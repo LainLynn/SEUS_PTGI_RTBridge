@@ -1,0 +1,15 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "package": "dev.rtbridge.mixin.entities",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "StagedVertexBufferAccessor",
+    "StagedDrawAccessor",
+    "RenderTypeGroupMixin",
+    "FeatureRenderDispatcherMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 0
+  }
+}

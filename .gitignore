@@ -1,0 +1,13 @@
+# Build output
+/build/
+/native/build/
+/dist/
+
+# Fetched by tools/fetch_sdks.sh (NVIDIA RTX SDKs License / AMD MIT): never committed
+/third_party/DLSS/
+/third_party/FidelityFX-SDK-1.1.4/
+/third_party/.wine-ffx/
+
+# SEUS-derived shader code (SEUS License forbids redistribution): local only.
+# The public form is the delta built by patcher/build.sh, which needs the user's own SEUS download.
+/pack/

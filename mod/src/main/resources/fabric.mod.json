@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "rtbridge",
+  "version": "1.0.0",
+  "name": "RTBridge (experimental)",
+  "description": "Personal experiment: NVIDIA DLSS Super Resolution, Ray Reconstruction, Frame Generation and Reflex (plus AMD FSR 3.1 frame generation) for Iris on Minecraft's Vulkan backend.",
+  "authors": ["lainlynn"],
+  "license": "All-Rights-Reserved",
+  "environment": "client",
+  "entrypoints": {
+    "sodium:config_api_user": ["dev.rtbridge.SodiumOptions"]
+  },
+  "mixins": ["rtbridge.mixins.json", "rtbridge.iris.mixins.json", "rtbridge.sodium.mixins.json", "rtbridge.entities.mixins.json", "rtbridge.physics.mixins.json", "rtbridge.dh.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.20.0",
+    "minecraft": "26.3.x",
+    "java": ">=25"
+  },
+  "recommends": {
+    "iris": "*"
+  }
+}

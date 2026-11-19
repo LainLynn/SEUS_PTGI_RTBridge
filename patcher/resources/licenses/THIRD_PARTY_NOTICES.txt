@@ -1,0 +1,49 @@
+Third-party components in RTBridge
+===================================
+
+NVIDIA DLSS / NGX SDK 310.9.16
+------------------------------
+The native bridge (librtbridge.so / rtbridge.dll) contains the NVIDIA NGX SDK library in object code form,
+statically linked. The DLSS runtime libraries in rtbridge/ngx/ (Super Resolution, Ray Reconstruction, Frame
+Generation) are downloaded by the installer directly from https://github.com/NVIDIA/DLSS.
+
+These are (c) NVIDIA Corporation and are licensed under the NVIDIA RTX SDKs License, not under RTBridge' license.
+A copy is in NVIDIA-RTX-SDK-LICENSE.txt next to this file. Your use of these NVIDIA components is subject to it;
+among other things you may not reverse engineer, decompile or disassemble them, or redistribute them on their own.
+
+NVIDIA, RTX and DLSS are trademarks and/or registered trademarks of NVIDIA Corporation. This project is not
+sponsored or endorsed by NVIDIA.
+
+AMD FidelityFX SDK 1.1.4 (frame interpolation + optical flow)
+
+Source files compiled into the native bridge and the pre-generated shader headers in third_party/ffx-shaders
+are derived from the AMD FidelityFX SDK, MIT license:
+
+
+Copyright (C) 2024 Advanced Micro Devices, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+
+
+SEUS PTGI HRR Test 2.1 and GFME
+-------------------------------
+SEUS is (c) Cody Darr (Sonic Ether) under the SEUS License; it is not included and must be downloaded from Sonic
+Ether's Patreon. The GFME 1.22 patch is by GeForceLegend (https://github.com/GeForceLegend/SEUS_PTGI_GFME) and is
+included unedited in the installer.

@@ -1,0 +1,13 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "package": "dev.rtbridge.mixin.sodium",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "RenderRegionManagerMixin",
+    "RenderRegionMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 0
+  }
+}

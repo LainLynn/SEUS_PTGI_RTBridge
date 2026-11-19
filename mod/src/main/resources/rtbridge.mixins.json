@@ -1,0 +1,21 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.rtbridge.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "VulkanBackendMixin",
+    "VulkanDeviceMixin",
+    "VulkanCommandEncoderAccessor",
+    "MinecraftMixin",
+    "FrontendGpuSurfaceAccessor",
+    "VulkanGpuSurfaceAccessor",
+    "VulkanGpuSurfaceMixin",
+    "VulkanQueueSubmissionMixin",
+    "GuiRendererMixin",
+    "VulkanInstanceMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

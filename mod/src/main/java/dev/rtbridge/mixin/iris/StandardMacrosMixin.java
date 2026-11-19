@@ -1,0 +1,34 @@
+package dev.rtbridge.mixin.iris;
+
+import com.google.common.collect.ImmutableList;
+import dev.rtbridge.PhysicsModCompat;
+import dev.rtbridge.RayTracing;
+import net.irisshaders.iris.gl.shader.StandardMacros;
+import net.irisshaders.iris.helpers.StringPair;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+/**
+ * Defines for the patched pack: RTBRIDGE_PHYSICS_MOD when Physics Mod is loaded (its water program only declares
+ * Physics Mod's ocean blocks and textures then: Iris rejects samplers and uniform blocks nothing registers), RTBRIDGE_RT
+ * while the mod's ray tracing is on (the pack's RT options read results only the mod writes).
+ */
+@Mixin(value = StandardMacros.class, remap = false)
+abstract class StandardMacrosMixin {
+    @Inject(method = "createStandardEnvironmentDefines", at = @At("RETURN"), cancellable = true, remap = false)
+    private static void rtBridge$physicsModDefine(CallbackInfoReturnable<ImmutableList<StringPair>> cir) {
+        ImmutableList.Builder<StringPair> defines = ImmutableList.<StringPair>builder().addAll(cir.getReturnValue());
+        if (PhysicsModCompat.present()) defines.add(new StringPair("RTBRIDGE_PHYSICS_MOD", "1"));
+        if (RayTracing.enabledForPack()) defines.add(new StringPair("RTBRIDGE_RT", "1"));
+        float firefly = dev.rtbridge.RTBridge.fireflyClamp();
+        if (RayTracing.enabledForPack() && firefly > 0f)
+            defines.add(new StringPair("RTBRIDGE_FIREFLY_CLAMP", String.format(java.util.Locale.ROOT, "%.3f", firefly)));
+        if (dev.rtbridge.Hdr.packHdr()) {
+            defines.add(new StringPair("RTBRIDGE_HDR", "1"));
+            defines.add(new StringPair("RTBRIDGE_HDR_RATIO", String.format(java.util.Locale.ROOT, "%.4f", dev.rtbridge.Hdr.ratio())));
+        }
+        cir.setReturnValue(defines.build());
+    }
+}

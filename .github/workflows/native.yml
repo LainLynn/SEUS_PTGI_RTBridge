@@ -1,0 +1,72 @@
+# Builds the native bridge (rtbridge.dll / librtbridge.so) on clean Windows and Linux runners.
+# The NVIDIA and AMD SDKs are fetched at build time (tools/fetch_sdks.sh) and never committed.
+name: native
+
+on:
+  push:
+    paths: ["native/**", "tools/fetch_sdks.sh", "third_party/ffx-shaders/**", ".github/workflows/native.yml"]
+  pull_request:
+    paths: ["native/**", "tools/fetch_sdks.sh", "third_party/ffx-shaders/**", ".github/workflows/native.yml"]
+  workflow_dispatch:
+
+env:
+  VULKAN_TAG: vulkan-sdk-1.4.341.0
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            platform: windows-x86_64
+            artifact: native/build/Release/rtbridge.dll
+          - os: ubuntu-22.04   # older glibc than most players' distros
+            platform: linux-x86_64
+            artifact: native/build/librtbridge.so
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep LF line endings (the FidelityFX patch expects them)
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Cache Vulkan headers + loader
+        id: vkcache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vulkan
+          key: vulkan-${{ env.VULKAN_TAG }}-${{ matrix.os }}
+
+      - name: Build Vulkan headers + loader
+        if: steps.vkcache.outputs.cache-hit != 'true'
+        run: |
+          VK="$RUNNER_TEMP/vulkan"
+          cd "$RUNNER_TEMP"
+          git clone --quiet --depth 1 --branch "$VULKAN_TAG" https://github.com/KhronosGroup/Vulkan-Headers.git
+          cmake -S Vulkan-Headers -B headers-build -DCMAKE_INSTALL_PREFIX="$VK" >/dev/null
+          cmake --install headers-build >/dev/null
+          git clone --quiet --depth 1 --branch "$VULKAN_TAG" https://github.com/KhronosGroup/Vulkan-Loader.git
+          cmake -S Vulkan-Loader -B loader-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$VK" \
+            -DCMAKE_INSTALL_PREFIX="$VK" -DBUILD_TESTS=OFF \
+            -DBUILD_WSI_XCB_SUPPORT=OFF -DBUILD_WSI_XLIB_SUPPORT=OFF -DBUILD_WSI_WAYLAND_SUPPORT=OFF
+          cmake --build loader-build --config Release --parallel
+          cmake --install loader-build --config Release
+
+      - name: Fetch SDKs (NVIDIA DLSS 310.9.16, AMD FidelityFX 1.1.4)
+        run: tools/fetch_sdks.sh
+
+      - name: Build native bridge
+        run: |
+          export VULKAN_SDK="$RUNNER_TEMP/vulkan"
+          cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$VULKAN_SDK"
+          cmake --build native/build --config Release --target rtbridge --parallel
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rtbridge-${{ matrix.platform }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error

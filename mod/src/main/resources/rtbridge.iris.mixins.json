@@ -1,0 +1,24 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "package": "dev.rtbridge.mixin.iris",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "CompositeRendererMixin",
+    "RenderTargetsMixin",
+    "FinalPassRendererMixin",
+    "PhysicsModIrisMixin",
+    "IrisPipelinesMixin",
+    "ExtendedShaderMixin",
+    "BlockMaterialMappingMixin",
+    "CompositeProgramAccessor",
+    "IrisRenderingPipelineMixin",
+    "ShadowRendererMixin",
+    "HeldItemLightMixin",
+    "StandardMacrosMixin",
+    "PipelineManagerMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 0
+  }
+}
