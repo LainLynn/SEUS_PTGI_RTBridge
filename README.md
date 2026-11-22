@@ -13,7 +13,7 @@ Generation and Reflex) to Iris on Minecraft's Vulkan backend. It comes with an i
 - Linux or Windows, 64-bit (x86-64)
 - Minecraft **26.3** with **Fabric Loader 0.20+** and **Java 25** (any launcher; Prism Launcher is used in the
   examples below)
-- **Sodium** and an **Iris build with Vulkan support** for 26.3 (acquired from the unstable-releases channel in the Iris Project discord server https://discord.gg/the-iris-project-774352792659820594; the Distant Horizons build that works with this setup can also be found there), where you can, both installed in the same instance
+- **Sodium** and an **Iris build with Vulkan support** for 26.3 (acquired from the unstable-releases channel in the Iris Project discord server https://discord.gg/the-iris-project-774352792659820594; the Distant Horizons build that works with this setup can also be found there), both installed in the same instance.
 - **Java 17 or newer** to run the installer. The Java your launcher uses for Minecraft works.
 - **SEUS PTGI HRR Test 2.1**, downloaded from [Sonic Ether's Patreon](https://www.patreon.com/sonicether) as
   `SEUS PTGI HRR Test 2.1.zip`. Keep the original zip as downloaded: the installer checks it and rejects modified
