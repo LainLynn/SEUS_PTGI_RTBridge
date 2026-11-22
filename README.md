@@ -61,18 +61,39 @@ Game folder:
 In Prism you can also right-click the instance → **Folder** to open it. Click the address bar of that Explorer window
 to copy the full path.
 
-Open the folder where you downloaded the installer, type `cmd` in the Explorer address bar and press Enter. Then run:
+Open the folder where you downloaded the installer. Then either use **Command Prompt** (type `cmd` in the Explorer
+address bar and press Enter) or **PowerShell** (right-click inside the folder → *Open in Terminal*). The commands are
+slightly different.
+
+Command Prompt:
 
 ```bat
 java -jar rtbridge-seus-installer.jar --minecraft "%APPDATA%\PrismLauncher\instances\<instance name>\minecraft"
 ```
 
-If Windows says `'java' is not recognized`, use the full path to a Java 17+ `java.exe` instead of `java`. In Prism,
-**Settings → Java** shows the path of the Java it uses, for example:
+PowerShell:
+
+```powershell
+java -jar rtbridge-seus-installer.jar --minecraft "$env:APPDATA\PrismLauncher\instances\<instance name>\minecraft"
+```
+
+If Windows says `java` is not recognized, you don't have Java on your PATH. Use the full path to a Java 17+
+`java.exe` instead. If you use Prism, it already has one. Use `java.exe`, not `javaw.exe`: `javaw.exe` shows no output
+and can't ask the license question.
+
+Command Prompt:
 
 ```bat
-"C:\Path\To\Java\bin\java.exe" -jar rtbridge-seus-installer.jar --minecraft "..."
+"%APPDATA%\PrismLauncher\java\java-runtime-epsilon\bin\java.exe" -jar rtbridge-seus-installer.jar --minecraft "%APPDATA%\PrismLauncher\instances\<instance name>\minecraft"
 ```
+
+PowerShell (note the `&` at the start):
+
+```powershell
+& "$env:APPDATA\PrismLauncher\java\java-runtime-epsilon\bin\java.exe" -jar rtbridge-seus-installer.jar --minecraft "$env:APPDATA\PrismLauncher\instances\<instance name>\minecraft"
+```
+
+If that folder doesn't exist, Prism's **Settings → Java** shows the path of the Java it uses.
 
 ### What the installer does
 
