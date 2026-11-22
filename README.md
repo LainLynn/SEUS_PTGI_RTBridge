@@ -120,12 +120,18 @@ Options:
 
 ## First start
 
-1. Start Minecraft and open **Options → Video Settings → Shader Packs**.
-2. Select **SEUS PTGI HRR Test 2.1 GFME 1.22 RC1 + RTBridge**.
-3. Open the pack's **Shader Pack Settings** and turn on **DLSS (RTBridge mod)**. Optionally also turn on
-   **DLSS: Ray Reconstruction** (needs DLSS on).
-4. The mod's own settings (quality presets, Frame Generation, Reflex and so on) are on the **RTBridge** page in
-   Sodium's video settings.
+1. Start Minecraft and set **Options → Video Settings → Graphics API** to **Prefer Vulkan (Experimental)**, then
+   restart the game. RTBridge only works on Vulkan. On Windows the *Default* setting uses OpenGL, which renders no
+   terrain with this pack.
+   On laptops with two GPUs, also make sure the game runs on the NVIDIA card. In Windows, add the `javaw.exe` your
+   launcher uses under **Settings → System → Display → Graphics** and set it to *High performance*. The game log
+   should say `Using graphics backend Vulkan` and name your RTX card.
+2. Open **Options → Video Settings → Shader Packs** and select **SEUS PTGI HRR Test 2.1 GFME 1.22 RC1 + RTBridge**.
+3. That's it: DLSS, Ray Reconstruction, hardware ray tracing, Frame Generation and Reflex are on by default. The
+   pack's own options are under **Shader Pack Settings**.
+4. The mod's own settings (quality presets, ray tracing, Frame Generation, Reflex, HDR and so on) are on the
+   **RTBridge** page in Sodium's video settings. HDR turns on by itself when Windows / your desktop has HDR
+   enabled for the display; otherwise the game stays SDR.
 
 The settings are stored in `rtbridge/config.properties` in the game folder. If DLSS doesn't turn on, check the game
 log for lines starting with `[RTBridge]` and the NGX log in `rtbridge/data/`.

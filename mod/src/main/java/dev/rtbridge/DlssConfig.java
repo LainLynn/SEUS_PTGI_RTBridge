@@ -28,10 +28,10 @@ final class DlssConfig {
 
             # Frame Generation: off, on (DLSS where supported, otherwise AMD FSR 3.1), dlss or fsr.
             # DLSS Frame Generation needs an RTX 40 series or newer; FSR frame generation works on any GPU.
-            frameGeneration=off
+            frameGeneration=on
 
             # NVIDIA Reflex (lower input latency, especially with Frame Generation): off, on or boost.
-            reflex=off
+            reflex=on
 
             # Hardware ray tracing (experimental, work in progress): off, on, debug or shadows.
             # on/debug turn on the GPU's ray tracing features and build the loaded terrain into ray tracing
@@ -40,7 +40,7 @@ final class DlssConfig {
             # surface direction, fading with distance); switching between on and debug applies live.
             # shadows shows the raw ray traced sun visibility (white = lit, black = shadow, blue = sky) as traced
             # this frame, before denoising and upscaling (needs the patched shader pack).
-            rayTracing=off
+            rayTracing=on
 
             # Size of the sun/moon for ray traced shadows, as its angular radius in degrees (the real sun: 0.27).
             # Bigger = softer shadow edges (and more noise for DLSS to clean up); 0 = perfectly hard shadows.
@@ -71,7 +71,7 @@ final class DlssConfig {
             rtEmissiveBounce=0.25
 
             # Extra brightness factor for lava's light only (on top of rtEmissiveLight; also a held lava bucket).
-            rtLavaLight=1.0
+            rtLavaLight=3.0
 
             # Light sources held by you and by other players / mobs (torches, lanterns, glowstone, lava buckets...):
             # ray traced from the hand, with shadows and the block's own colour, as bright as the same block placed
@@ -84,12 +84,13 @@ final class DlssConfig {
 
             # How far out (blocks from the camera) Distant Horizons' terrain goes into the ray traced scene. Farther
             # costs GPU memory (and a little ray time); 256 .. 8192.
-            rtDhDistance=1536
+            rtDhDistance=4096
 
             # HDR output (HDR10) on an HDR display: the sun, sky, lava, torches and shiny highlights go brighter than
             # SDR white, up to hdrPeak. Needs HDR switched on for the display in the system settings and a game restart
             # (the window's swapchain format is picked at startup). The HUD and menus stay at hdrPaperWhite.
-            hdr=false
+            # Without an HDR display (or with HDR off in the system settings) the game simply stays SDR.
+            hdr=true
 
             # Brightness of SDR white (the HUD, menus, and the picture's normal white) in nits. Match it to the
             # system's SDR brightness setting so the game looks like other windows.
@@ -97,7 +98,7 @@ final class DlssConfig {
 
             # The display's peak brightness in nits (the brightest highlights). Changing this or hdrPaperWhite reloads
             # the shader pack (the pack's tone mapping uses their ratio).
-            hdrPeak=450
+            hdrPeak=500
 
             # Sharpening of the HDR picture (in HDR the pack's final pass is bypassed; 1 = its POST_SHARPENING default).
             hdrSharpening=1.0
@@ -109,12 +110,13 @@ final class DlssConfig {
             # already around that spot (the light cache's average). Removes the single-pixel sparkles from small bright
             # spots seen through a gap or a glass block, at the cost of some of that light (rooms lit only through small
             # openings get a bit darker). Lower = stronger; 0 = off. Changing it reloads the shader pack.
-            rtFireflyClamp=4.0
+            rtFireflyClamp=0
 
             # Diagnostics for the ray traced GI (applies live; 0 = normal). Add up: 1 = GI rays ignore entities (players,
             # mobs, Physics Mod debris), 2 = no sky light for rays that leave, 4 = no sunlight at ray hits, 8 = what GI
             # rays hit stays black (no bounce at all), 16 = the light cache's rays find nothing (no multi-bounce),
-            # 32 = the light cache's rays get no sky light, 64 = what the light cache's rays hit stays black.
+            # 32 = the light cache's rays get no sky light, 64 = what the light cache's rays hit stays black,
+            # 128 = the pixels taken for the first-person hand turn magenta.
             rtGiDebug=0
 
             # Log GPU times and the presented frame rate every 15 seconds.
@@ -147,15 +149,15 @@ final class DlssConfig {
     boolean rtEmissiveShadows = true;
     float rtEmissiveLight = 2.0f;
     float rtEmissiveBounce = 0.25f;
-    float rtLavaLight = 1.0f;
+    float rtLavaLight = 3.0f;
     float rtHeldLight = 1.0f;
     int rtGiDebug;
-    float rtFireflyClamp = 4.0f;
+    float rtFireflyClamp = 0f;
     boolean hdr;
-    int hdrPaperWhite = 200, hdrPeak = 450;
+    int hdrPaperWhite = 200, hdrPeak = 500;
     float hdrSharpening = 1.0f, hdrUiBrightness = 1.0f;
     boolean rtDistantHorizons = true;
-    int rtDhDistance = 1536;
+    int rtDhDistance = 4096;
 
     private static DlssConfig instance;
 
@@ -235,20 +237,20 @@ final class DlssConfig {
             setPreset(p.getProperty("preset", "K"));
             setRrPreset(p.getProperty("rrPreset", "default"));
             entityMask = bool(p, "entityMask", true);
-            frameGeneration = switch (p.getProperty("frameGeneration", "off").trim().toLowerCase()) {
+            frameGeneration = switch (p.getProperty("frameGeneration", "on").trim().toLowerCase()) {
                 case "on", "true", "auto" -> 1;
                 case "dlss" -> 2;
                 case "fsr" -> 3;
                 default -> 0;
             };
-            reflex = switch (p.getProperty("reflex", "off").trim().toLowerCase()) {
+            reflex = switch (p.getProperty("reflex", "on").trim().toLowerCase()) {
                 case "on", "true" -> 1;
                 case "boost" -> 2;
                 default -> 0;
             };
             logTiming = bool(p, "logTiming", false);
             boolean rtWasOn = rayTracing != 0;
-            rayTracing = switch (p.getProperty("rayTracing", "off").trim().toLowerCase()) {
+            rayTracing = switch (p.getProperty("rayTracing", "on").trim().toLowerCase()) {
                 case "on", "true" -> 1;
                 case "debug" -> 2;
                 case "shadows" -> 3;
@@ -282,9 +284,9 @@ final class DlssConfig {
                 rtEmissiveBounce = 0.25f;
             }
             try {
-                rtLavaLight = Math.max(0f, Math.min(20f, Float.parseFloat(p.getProperty("rtLavaLight", "1.0").trim())));
+                rtLavaLight = Math.max(0f, Math.min(20f, Float.parseFloat(p.getProperty("rtLavaLight", "3.0").trim())));
             } catch (NumberFormatException e) {
-                rtLavaLight = 1.0f;
+                rtLavaLight = 3.0f;
             }
             try {
                 rtHeldLight = Math.max(0f, Math.min(20f, Float.parseFloat(p.getProperty("rtHeldLight", "1.0").trim())));
@@ -293,18 +295,18 @@ final class DlssConfig {
             }
             rtDistantHorizons = bool(p, "rtDistantHorizons", true);
             try {
-                rtDhDistance = Math.max(256, Math.min(8192, Integer.parseInt(p.getProperty("rtDhDistance", "1536").trim())));
+                rtDhDistance = Math.max(256, Math.min(8192, Integer.parseInt(p.getProperty("rtDhDistance", "4096").trim())));
             } catch (NumberFormatException e) {
-                rtDhDistance = 1536;
+                rtDhDistance = 4096;
             }
             float oldRatio = hdrPeak / (float) hdrPaperWhite;
-            rtGiDebug = intIn(p, "rtGiDebug", 0, 0, 127);
+            rtGiDebug = intIn(p, "rtGiDebug", 0, 0, 255);
             float oldFirefly = rtFireflyClamp;
-            rtFireflyClamp = floatIn(p, "rtFireflyClamp", 4.0f, 0f, 100f);
+            rtFireflyClamp = floatIn(p, "rtFireflyClamp", 0f, 0f, 100f);
             boolean fireflyChanged = oldFirefly != rtFireflyClamp;
-            hdr = bool(p, "hdr", false);
+            hdr = bool(p, "hdr", true);
             hdrPaperWhite = intIn(p, "hdrPaperWhite", 200, 80, 1000);
-            hdrPeak = intIn(p, "hdrPeak", 450, 100, 10000);
+            hdrPeak = intIn(p, "hdrPeak", 500, 100, 10000);
             hdrSharpening = floatIn(p, "hdrSharpening", 1.0f, 0f, 3f);
             hdrUiBrightness = floatIn(p, "hdrUiBrightness", 1.0f, 0.2f, 5f);
             boolean hdrRatioChanged = Math.abs(oldRatio - hdrPeak / (float) hdrPaperWhite) > 1e-4f;

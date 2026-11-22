@@ -22,6 +22,8 @@ abstract class StandardMacrosMixin {
         ImmutableList.Builder<StringPair> defines = ImmutableList.<StringPair>builder().addAll(cir.getReturnValue());
         if (PhysicsModCompat.present()) defines.add(new StringPair("RTBRIDGE_PHYSICS_MOD", "1"));
         if (RayTracing.enabledForPack()) defines.add(new StringPair("RTBRIDGE_RT", "1"));
+        // rtbridgeHandReprojection is registered (MatrixUniformsMixin): the hand's motion vectors (HandMotion)
+        defines.add(new StringPair("RTBRIDGE_HAND_MOTION", "1"));
         float firefly = dev.rtbridge.RTBridge.fireflyClamp();
         if (RayTracing.enabledForPack() && firefly > 0f)
             defines.add(new StringPair("RTBRIDGE_FIREFLY_CLAMP", String.format(java.util.Locale.ROOT, "%.3f", firefly)));

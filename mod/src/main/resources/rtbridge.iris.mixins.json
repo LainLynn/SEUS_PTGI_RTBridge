@@ -16,7 +16,8 @@
     "ShadowRendererMixin",
     "HeldItemLightMixin",
     "StandardMacrosMixin",
-    "PipelineManagerMixin"
+    "PipelineManagerMixin",
+    "MatrixUniformsMixin"
   ],
   "injectors": {
     "defaultRequire": 0

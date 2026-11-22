@@ -119,6 +119,13 @@ final class RtGiPass {
                 return ((Occupancy(sectionEntry(uint(slot)).occupancy).bits[bit >> 5] >> (bit & 31u)) & 1u) != 0u;
             }
 
+            vec3 worldPosAt(ivec2 p, float depth) {
+                float ndcZ = (pc.region.w & 2) != 0 ? 1.0 - 2.0 * depth : depth;
+                vec2 coord = (vec2(p) + 0.5) * pc.screen.zw - pc.screen.xy * 0.5;
+                vec4 v = pc.projectionInverse * vec4(coord * 4.0 - 1.0, ndcZ, 1.0);
+                return (pc.viewInverse * vec4(v.xyz / v.w, 1.0)).xyz;
+            }
+
             vec3 worldPos(ivec2 p) {
                 p = clamp(p, ivec2(0), pc.region.xy - 1);
                 float depth = texelFetch(depthTex, p, 0).r;
@@ -563,7 +570,17 @@ final class RtGiPass {
                     // pack aims GI rays around the normal-mapped normal, which can dip below the face, and flipping
                     // towards those put the start (and the direct light's shadow rays) inside the block: light from
                     // behind the wall got through.
-                    if (faceNormal ? dot(surfaceNormal, w) > 0.0 : dot(surfaceNormal, dir) < 0.0) surfaceNormal = -surfaceNormal;
+                    // The first-person hand: its depth-rebuilt position (squashed depth through the world's view-bobbed
+                    // projection) is a point just in front of the eye that the bob moves around - "the side the camera
+                    // sees" from it flipped the normal on part of the held item every step, and with it the direct light
+                    // (lights behind the flipped normal count for nothing): a shadow across the item. The pixel's view
+                    // ray instead, from two points on it (the bob's offset cancels).
+                    vec3 toSurface = w;
+                    if (hand && !absolute) {
+                        vec3 a = worldPosAt(p, 0.9), b = worldPosAt(p, 0.1);
+                        toSurface = dot(b, b) > dot(a, a) ? b - a : a - b;
+                    }
+                    if (faceNormal ? dot(surfaceNormal, toSurface) > 0.0 : dot(surfaceNormal, dir) < 0.0) surfaceNormal = -surfaceNormal;
                     origin = w + (absolute ? vec3(0.0) : start.xyz) + surfaceNormal * (0.01 + length(w) * 0.0006) + pc.cameraOffset.xyz;
                     torches = !reflection && (pc.region.w & 16) != 0;
                     emitters = !reflection && (pc.region.w & 32) != 0;
@@ -583,7 +600,7 @@ final class RtGiPass {
                 // player's own body).
                 // rtGiDebug (diagnostics, flag word bits 12+): 1 no entities, 2 no sky at misses, 4 no sun at hits,
                 // 8 GI ray hits black, 16 light cache rays find nothing, 32 light cache rays: no sky, 64 light cache
-                // rays: hits black
+                // rays: hits black, 128 hand pixels magenta
                 int dbg = pc.region.w >> 12;
                 bool cacheOff = cache && (dbg & 16) != 0;
                 if (cache && (dbg & 32) != 0) dbg |= 2;
@@ -643,6 +660,8 @@ final class RtGiPass {
                     uint torchSeed = hash(uint(p.x) * 2654435761u + hash(uint(p.y) * 40503u + uint(pc.region.z) * 9176u));
                     glow += directLight(origin, torchNormal, torchSeed, entityMask, torches, emitters, held, pomHit, pomCode);
                 }
+                // rtGiDebug 128: the pixels taken for the first-person hand (their GI turns magenta)
+                if ((dbg & 128) != 0 && hand && !cache && !reflection) glow += vec3(30.0, 0.0, 30.0);
                 vec3 transmittance;
                 TRANSMITTANCE(hitT, transmittance);
                 // Reflections: rain between the surface and what it reflects (up to the rain distance, counted from the
