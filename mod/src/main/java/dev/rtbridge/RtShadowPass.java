@@ -153,10 +153,12 @@ final class RtShadowPass {
                 // geometric normal into g/b and the two-sided flag into a; an older pack leaves all -1 there.)
                 vec3 L = normalize(pc.light.xyz);
                 vec4 surface = imageLoad(outImage, p);
-                // a = two-sided (0/1) + parallax depth offset * 0.5 (an older pack: -1, no information)
+                // a = kind (0 = solid, 1 = grass/plants, 2 = leaves; 1 and 2 are two-sided) + parallax depth offset
+                // * 0.5 (an older pack: -1, no information; a pack before leaves were told apart: 0/1 only)
                 bool packInfo = surface.a >= 0.0;
                 bool twoSided = surface.a > 0.75;
-                float parallax = packInfo ? (surface.a - (twoSided ? 1.0 : 0.0)) * 2.0 : 0.0;
+                bool leaves = surface.a > 1.75;
+                float parallax = packInfo ? (surface.a - (leaves ? 2.0 : twoSided ? 1.0 : 0.0)) * 2.0 : 0.0;
                 vec3 geoNormal = vec3(0.0);
                 if (packInfo) {
                     vec2 fenc = surface.gb * 4.0 - 2.0;
@@ -194,7 +196,13 @@ final class RtShadowPass {
                 }
 
                 float dist = length(toCamera);
-                vec3 origin = w + pc.cameraOffset.xyz + n * (0.01 + dist * 0.0006);
+                // Foliage seen from its shadowed side (sun behind the leaf): the sunlight that reaches it comes through
+                // the leaf. A ray from the camera side would cross the leaf's own opaque texel and always be blocked,
+                // so start on the sun side instead (deferred12 shades this as transmitted light). A leaf block's
+                // own leaves don't block it either: the ray starts where it leaves that block, so leaves at the
+                // edge of a canopy get light and the ones deeper inside stay shadowed by the blocks in front.
+                bool through = packInfo && twoSided && dot(n, L) < 0.0;
+                vec3 origin = w + pc.cameraOffset.xyz + (through ? -n : n) * (0.01 + dist * 0.0006);
 
                 uint seed = hash(uint(p.x) * 1973u + hash(uint(p.y) * 9277u + uint(pc.region.z) * 26699u));
                 float r1 = float(hash(seed)) / 4294967296.0, r2 = float(hash(seed + 1u)) / 4294967296.0;
@@ -203,12 +211,22 @@ final class RtShadowPass {
                 float radius = sqrt(r1) * pc.light.w, angle = 6.2831853 * r2;
                 vec3 dir = normalize(L + (t * cos(angle) + b * sin(angle)) * radius);
 
+                float tMin = 0.0;
+                if (through && leaves) {
+                    // (origin is just behind the face, inside the leaf block; TLAS space has the block grid on integers)
+                    vec3 cell = floor(origin);
+                    vec3 safeDir = vec3(abs(dir.x) > 1e-6 ? dir.x : 1e-6, abs(dir.y) > 1e-6 ? dir.y : 1e-6,
+                            abs(dir.z) > 1e-6 ? dir.z : 1e-6);
+                    vec3 tExit = (cell + step(0.0, safeDir) - origin) / safeDir;
+                    tMin = min(max(min(tExit.x, min(tExit.y, tExit.z)), 0.0) + 0.002, pc.cameraOffset.w * 0.5);
+                }
+
                 rayQueryEXT rq;
                 // (no entities for the first-person hand, which sits inside the player's own body: its pixels are
                 // the ones whose depth differs from Iris's copy taken before the hand was drawn)
                 bool hand = depth != texelFetch(noHandDepth, p, 0).r;
                 rayQueryInitializeEXT(rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT, hand ? MASK_TRIANGLES : MASK_TRIANGLES | MASK_ENTITY,
-                        origin, 0.0, dir, pc.cameraOffset.w);
+                        origin, tMin, dir, pc.cameraOffset.w);
                 // Stained glass the sunlight passes on its way (the colour only matters when nothing blocks it, so
                 // the order the candidates come in does not)
                 vec3 sunTint = vec3(1.0);
