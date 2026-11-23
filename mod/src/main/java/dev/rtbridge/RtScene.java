@@ -69,6 +69,9 @@ final class RtScene {
         RayTracing.Buffer glowStorage, glowRecords;
         int glowCount;
         int emitterCount; // light-emitting block records after the occupancy bits
+        // opacity micromap of the alpha quads (RtOpacity; 0 / null without)
+        long micromap;
+        RayTracing.Buffer micromapStorage;
         long contentHash;
         long[] partHashes; // diagnostics: positions, texcoords, colours, materials
         int quadCount;
@@ -80,7 +83,8 @@ final class RtScene {
         }
 
         long bytes() {
-            return storage.size() + quads.size() + (glowStorage != null ? glowStorage.size() + glowRecords.size() : 0);
+            return storage.size() + quads.size() + (glowStorage != null ? glowStorage.size() + glowRecords.size() : 0)
+                    + (micromapStorage != null ? micromapStorage.size() : 0);
         }
     }
 
@@ -147,6 +151,11 @@ final class RtScene {
     // Terrain part of the TLAS input, kept on the CPU (entities are appended every frame).
     private ByteBuffer terrainInstances, terrainTable;
     private int terrainInstanceCount, terrainTableCount;
+
+    /** First Distant Horizons instance in the TLAS (the debug view tints DH terrain). */
+    int dhFirstInstance() {
+        return terrainInstanceCount + 1 + physicsSlotsInTlas;
+    }
     // This frame's entities (from Iris's shadow pass, see EntityCapture): one BLAS, released after the frame.
     private long entityBlasAddress;
     private RayTracing.Buffer entityRecords;
@@ -179,6 +188,8 @@ final class RtScene {
     private long totalTriangles, totalGlow, totalEmitters;
     private long storageBytes;
     private long builtSinceLog, decodedSinceLog, unchangedSinceLog, reusedSinceLog;
+    /** Opacity micromaps since the last log: sections with one, micromap builds, alpha triangles by kind. */
+    private long ommSectionsSinceLog, ommBuildsSinceLog, ommOpaqueSinceLog, ommMappedSinceLog, ommUnknownSinceLog;
 
     // Sections Sodium unloaded stay in the scene for a while: walking back and forth over a chunk border unloads and
     // reloads a whole ring of chunks at the edge of the render distance each time (hundreds of sections), and a
@@ -390,6 +401,11 @@ final class RtScene {
         // Sodium rebuilds sections whose geometry did not change (seen: hundreds per second while walking around in
         // one place). Same quads as the section already in the scene (in any order): keep its BLAS.
         long hash = contentHash(posBase, quadBase, totalQuads, opaqueQuads);
+        // the opacity micromaps come from the block atlas: after a reload, unchanged quads still need new ones
+        if (rt.opacity != null && totalQuads > opaqueQuads) {
+            rt.opacity.refreshAtlas();
+            hash = mix(hash ^ (0x51ED27L * (rt.opacity.generation() + 1)));
+        }
         Section current = sections.get(key);
         if (current != null && current.contentHash == hash) {
             MemoryUtil.memFree(positions);
@@ -538,10 +554,16 @@ final class RtScene {
         storageBytes -= s.bytes();
         long blas = s.blas, glowBlas = s.glowBlas;
         RayTracing.Buffer storage = s.storage, quads = s.quads, glowStorage = s.glowStorage, glowRecords = s.glowRecords;
+        long micromap = s.micromap;
+        RayTracing.Buffer micromapStorage = s.micromapStorage;
         rt.retire(() -> {
             vkDestroyAccelerationStructureKHR(rt.vk, blas, null);
             rt.destroyBuffer(storage);
             rt.destroyBuffer(quads);
+            if (micromapStorage != null) { // (after the BLAS that refers to it)
+                EXTOpacityMicromap.vkDestroyMicromapEXT(rt.vk, micromap, null);
+                rt.destroyBuffer(micromapStorage);
+            }
             if (glowStorage != null) {
                 vkDestroyAccelerationStructureKHR(rt.vk, glowBlas, null);
                 rt.destroyBuffer(glowStorage);
@@ -695,6 +717,20 @@ final class RtScene {
         ensureQuadIndices(maxVertices);
 
         int n = batch.size();
+        // Opacity micromaps for the alpha quads (RtOpacity, RTX 40 series and newer): classified on the CPU, built just
+        // before the BLASes that use them. Sections whose alpha triangles all stay UNKNOWN get none (no use).
+        RtOpacity.SectionMaps[] maps = new RtOpacity.SectionMaps[n];
+        if (rt.opacity != null && rt.opacity.refreshAtlas()) {
+            for (int i = 0; i < n; i++) {
+                Pending p = batch.get(i);
+                if (p.alphaQuads == 0) continue;
+                RtOpacity.SectionMaps m = rt.opacity.classifySection(MemoryUtil.memAddress(p.quads), p.opaqueQuads, p.alphaQuads);
+                if (m != null && (m.hasMicromap() || m.opaqueTriangles > 0)) maps[i] = m;
+            }
+        }
+        // per section: usage counts of its micromap build, then of its BLAS geometry
+        VkMicromapUsageEXT.Buffer ommUsages = VkMicromapUsageEXT.calloc(2 * n * (RtOpacity.LEVEL_CAP + 1));
+        VkAccelerationStructureTrianglesOpacityMicromapEXT.Buffer ommGeometries = VkAccelerationStructureTrianglesOpacityMicromapEXT.calloc(n);
         // Per-build structs live on the heap: a full batch is larger than LWJGL's thread-local stack.
         // Build i: triangles of section i; build n + k: glow boxes of the k-th section that has some.
         VkAccelerationStructureGeometryKHR.Buffer geometries = VkAccelerationStructureGeometryKHR.calloc(3 * n);
@@ -711,9 +747,17 @@ final class RtScene {
             int flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
                     | (RayTracing.positionFetch ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR : 0);
 
-            // all build inputs (vertex positions, glow boxes) of the batch in one pooled buffer
+            long[] micromaps = new long[n];
+            RayTracing.Buffer[] micromapStorages = new RayTracing.Buffer[n];
+            buildMicromaps(cb, stack, maps, ommUsages, micromaps, micromapStorages);
+
+            // all build inputs (vertex positions, glow boxes, micromap indices) of the batch in one pooled buffer
             long inputBytes = 0;
-            for (Pending p : batch) inputBytes += align((long) (p.opaqueQuads + p.alphaQuads) * 48, 256) + align((long) p.glowCount * 24, 256);
+            for (int i = 0; i < n; i++) {
+                Pending p = batch.get(i);
+                inputBytes += align((long) (p.opaqueQuads + p.alphaQuads) * 48, 256) + align((long) p.glowCount * 24, 256)
+                        + (maps[i] != null ? align((long) p.alphaQuads * 2 * 4, 256) : 0);
+            }
             RayTracing.Buffer input = rt.pooledBuffer(inputBytes, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, true);
             inputs.add(input);
             long inputOffset = 0;
@@ -747,7 +791,27 @@ final class RtScene {
                     primitiveCounts[geometryCount++] = p.opaqueQuads * 2;
                 }
                 if (p.alphaQuads > 0) {
-                    setTriangles(geometries.get(3 * i + geometryCount), vbAddress + p.opaqueQuads * 48L, p.alphaQuads * 4, false);
+                    VkAccelerationStructureGeometryKHR alpha = geometries.get(3 * i + geometryCount);
+                    setTriangles(alpha, vbAddress + p.opaqueQuads * 48L, p.alphaQuads * 4, false);
+                    RtOpacity.SectionMaps m = maps[i];
+                    if (m != null) {
+                        long indexOffset = inputOffset;
+                        inputOffset += align((long) p.alphaQuads * 2 * 4, 256);
+                        MemoryUtil.memIntBuffer(input.mapped() + indexOffset, m.indices.length).put(m.indices);
+                        VkAccelerationStructureTrianglesOpacityMicromapEXT omm = ommGeometries.get(i).sType$Default()
+                                .indexType(VK_INDEX_TYPE_UINT32).indexStride(4).baseTriangle(0).micromap(micromaps[i]);
+                        omm.indexBuffer().deviceAddress(input.address() + indexOffset);
+                        int k = usageCounts(ommUsages, 2 * i + 1, m.trianglesPerLevel);
+                        if (k > 0) omm.pUsageCounts(VkMicromapUsageEXT.create(ommUsages.get((2 * i + 1) * (RtOpacity.LEVEL_CAP + 1)).address(), k));
+                        omm.usageCountsCount(k);
+                        alpha.geometry().triangles().pNext(omm.address());
+                        s.micromap = micromaps[i];
+                        s.micromapStorage = micromapStorages[i];
+                        ommSectionsSinceLog++;
+                        ommOpaqueSinceLog += m.opaqueTriangles;
+                        ommMappedSinceLog += m.indices.length - m.opaqueTriangles - m.unknownTriangles;
+                        ommUnknownSinceLog += m.unknownTriangles;
+                    }
                     ranges.get(3 * i + geometryCount).primitiveCount(p.alphaQuads * 2);
                     primitiveCounts[geometryCount++] = p.alphaQuads * 2;
                 }
@@ -826,12 +890,113 @@ final class RtScene {
             infos.free();
             ranges.free();
             MemoryUtil.memFree(rangePointers);
+            ommUsages.free();
+            ommGeometries.free();
         }
         // BLAS writes -> TLAS build reads
         memoryBarrier(cb, KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                 VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
                 KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                 VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+    }
+
+    /**
+     * Records the micromap builds of the batch's sections that have per-micro-triangle data ({@link RtOpacity}), and the
+     * barrier to the BLAS builds that read them. Fills micromaps / storages per batch index (0 / null for the others).
+     */
+    private void buildMicromaps(VkCommandBuffer cb, MemoryStack stack, RtOpacity.SectionMaps[] maps, VkMicromapUsageEXT.Buffer usages,
+                                long[] micromaps, RayTracing.Buffer[] storages) {
+        int n = maps.length, count = 0;
+        long inputBytes = 256; // (room to align the start: triangle arrays and data must sit at multiples of 256)
+        for (RtOpacity.SectionMaps m : maps) {
+            if (m == null || !m.hasMicromap()) continue;
+            count++;
+            inputBytes += align((long) m.levels.length * 8, 256) + align(m.data.length, 256);
+        }
+        if (count == 0) return;
+        RayTracing.Buffer input = rt.pooledBuffer(inputBytes, EXTOpacityMicromap.VK_BUFFER_USAGE_MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT, true);
+        VkMicromapBuildInfoEXT.Buffer infos = VkMicromapBuildInfoEXT.calloc(count);
+        try {
+            long base = align(input.address(), 256), mappedBase = input.mapped() + (base - input.address());
+            long[] scratchOffsets = new long[count];
+            long scratchTotal = 0, offset = 0;
+            int b = 0;
+            for (int i = 0; i < n; i++) {
+                RtOpacity.SectionMaps m = maps[i];
+                if (m == null || !m.hasMicromap()) continue;
+                long triangleOffset = offset;
+                offset += align((long) m.levels.length * 8, 256);
+                long dataOffset = offset;
+                offset += align(m.data.length, 256);
+                // VkMicromapTriangleEXT: data offset (4 bytes), subdivision level (2), format (2)
+                long tp = mappedBase + triangleOffset;
+                for (int e = 0; e < m.levels.length; e++, tp += 8) {
+                    MemoryUtil.memPutInt(tp, m.offsets[e]);
+                    MemoryUtil.memPutShort(tp + 4, (short) m.levels[e]);
+                    MemoryUtil.memPutShort(tp + 6, (short) EXTOpacityMicromap.VK_OPACITY_MICROMAP_FORMAT_4_STATE_EXT);
+                }
+                MemoryUtil.memByteBuffer(mappedBase + dataOffset, m.data.length).put(m.data);
+                int k = usageCounts(usages, 2 * i, m.entriesPerLevel);
+                VkMicromapBuildInfoEXT info = infos.get(b).sType$Default()
+                        .type(EXTOpacityMicromap.VK_MICROMAP_TYPE_OPACITY_MICROMAP_EXT)
+                        .flags(EXTOpacityMicromap.VK_BUILD_MICROMAP_PREFER_FAST_TRACE_BIT_EXT)
+                        .mode(EXTOpacityMicromap.VK_BUILD_MICROMAP_MODE_BUILD_EXT)
+                        .pUsageCounts(VkMicromapUsageEXT.create(usages.get(2 * i * (RtOpacity.LEVEL_CAP + 1)).address(), k))
+                        .usageCountsCount(k)
+                        .triangleArrayStride(8);
+                info.data().deviceAddress(base + dataOffset);
+                info.triangleArray().deviceAddress(base + triangleOffset);
+                try (MemoryStack frame = stack.push()) {
+                    VkMicromapBuildSizesInfoEXT sizes = VkMicromapBuildSizesInfoEXT.calloc(frame).sType$Default();
+                    EXTOpacityMicromap.vkGetMicromapBuildSizesEXT(rt.vk, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, info, sizes);
+                    RayTracing.Buffer storage = rt.createBuffer(sizes.micromapSize(), EXTOpacityMicromap.VK_BUFFER_USAGE_MICROMAP_STORAGE_BIT_EXT, false);
+                    LongBuffer out = frame.mallocLong(1);
+                    int result = EXTOpacityMicromap.vkCreateMicromapEXT(rt.vk, VkMicromapCreateInfoEXT.calloc(frame).sType$Default()
+                            .buffer(storage.handle()).offset(0).size(sizes.micromapSize())
+                            .type(EXTOpacityMicromap.VK_MICROMAP_TYPE_OPACITY_MICROMAP_EXT), null, out);
+                    if (result != VK_SUCCESS) rt.destroyBuffer(storage);
+                    RayTracing.check(result, "vkCreateMicromapEXT");
+                    micromaps[i] = out.get(0);
+                    storages[i] = storage;
+                    info.dstMicromap(micromaps[i]);
+                    scratchOffsets[b] = scratchTotal;
+                    scratchTotal += align(Math.max(sizes.buildScratchSize(), 1), rt.scratchAlignment);
+                }
+                b++;
+            }
+            rt.flush(input);
+            RayTracing.Buffer scratch = rt.pooledBuffer(scratchTotal + rt.scratchAlignment, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+            long scratchBase = align(scratch.address(), rt.scratchAlignment);
+            for (int j = 0; j < count; j++) infos.get(j).scratchData().deviceAddress(scratchBase + scratchOffsets[j]);
+            EXTOpacityMicromap.vkCmdBuildMicromapsEXT(cb, infos);
+            rt.recycle(scratch);
+            rt.recycle(input);
+            ommBuildsSinceLog += count;
+            // micromap writes -> the BLAS builds that read them
+            try (MemoryStack frame = stack.push()) {
+                VkMemoryBarrier2.Buffer mb = VkMemoryBarrier2.calloc(1, frame).sType$Default()
+                        .srcStageMask(EXTOpacityMicromap.VK_PIPELINE_STAGE_2_MICROMAP_BUILD_BIT_EXT)
+                        .srcAccessMask(EXTOpacityMicromap.VK_ACCESS_2_MICROMAP_WRITE_BIT_EXT)
+                        .dstStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR)
+                        .dstAccessMask(EXTOpacityMicromap.VK_ACCESS_2_MICROMAP_READ_BIT_EXT);
+                VkDependencyInfo dependency = VkDependencyInfo.calloc(frame).sType$Default().pMemoryBarriers(mb);
+                if (cb.getCapabilities().vkCmdPipelineBarrier2 != 0) VK13.vkCmdPipelineBarrier2(cb, dependency);
+                else KHRSynchronization2.vkCmdPipelineBarrier2KHR(cb, dependency);
+            }
+        } finally {
+            infos.free();
+        }
+    }
+
+    /** Writes the non-zero per-level counts (4-state) into slot group {@code group} of {@code usages}; returns how many. */
+    private static int usageCounts(VkMicromapUsageEXT.Buffer usages, int group, int[] perLevel) {
+        int k = 0, first = group * (RtOpacity.LEVEL_CAP + 1);
+        for (int level = 0; level < perLevel.length; level++) {
+            if (perLevel[level] == 0) continue;
+            usages.get(first + k++).count(perLevel[level]).subdivisionLevel(level)
+                    .format(EXTOpacityMicromap.VK_OPACITY_MICROMAP_FORMAT_4_STATE_EXT);
+        }
+        return k;
     }
 
     void setTriangles(VkAccelerationStructureGeometryKHR g, long vertexAddress, int vertices, boolean opaque) {
@@ -1079,6 +1244,13 @@ final class RtScene {
                 sections.size(), String.format("%.2f", totalTriangles / 1e6) + " (+" + entityQuads * 2 + " entity)", totalGlow, totalEmitters, storageBytes / (1024 * 1024), pending.size(),
                 Math.round(seconds), decodedSinceLog, builtSinceLog, unchangedSinceLog, reusedSinceLog, parkedUntil.size(), entityRefitFrames, entityBuildFrames, entityQuads, entityBlasCapacity, physics.stats() + "; " + dh.stats() + "; " + HeldLights.stats());
         decodedSinceLog = builtSinceLog = unchangedSinceLog = reusedSinceLog = 0;
+        if (rt.opacity != null && ommSectionsSinceLog > 0) {
+            long all = ommOpaqueSinceLog + ommMappedSinceLog + ommUnknownSinceLog;
+            RTBridge.LOGGER.info("[RTBridge] Opacity micromaps, last {}s: {} sections ({} micromap builds), alpha triangles {}% solid, {}% mapped, {}% left to the shader; {}",
+                    Math.round(seconds), ommSectionsSinceLog, ommBuildsSinceLog, all > 0 ? 100 * ommOpaqueSinceLog / all : 0,
+                    all > 0 ? 100 * ommMappedSinceLog / all : 0, all > 0 ? 100 * ommUnknownSinceLog / all : 0, rt.opacity.stats());
+        }
+        ommSectionsSinceLog = ommBuildsSinceLog = ommOpaqueSinceLog = ommMappedSinceLog = ommUnknownSinceLog = 0;
         if (changeReasons[1] + changeReasons[2] + changeReasons[3] + changeReasons[4] + changeReasons[5] + changeReasons[0] > 0)
             RTBridge.LOGGER.info("[RTBridge] Re-meshed sections, what changed: {} new, {} quad count, {} positions, {} texcoords, {} colours, {} materials; {} within 2 sections of the camera",
                     changeReasons[0], changeReasons[1], changeReasons[2], changeReasons[3], changeReasons[4], changeReasons[5], changeReasons[6]);

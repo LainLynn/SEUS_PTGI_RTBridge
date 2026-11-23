@@ -47,16 +47,22 @@ public final class RayTracing {
     private static final VulkanPNextStruct AS_FEATURES = new VulkanPNextStruct(VkPhysicalDeviceAccelerationStructureFeaturesKHR.class);
     private static final VulkanPNextStruct RAY_QUERY_FEATURES = new VulkanPNextStruct(VkPhysicalDeviceRayQueryFeaturesKHR.class);
     private static final VulkanPNextStruct POSITION_FETCH_FEATURES = new VulkanPNextStruct(VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR.class);
+    private static final String OPACITY_MICROMAP_EXTENSION = "VK_EXT_opacity_micromap";
+    private static final VulkanPNextStruct OPACITY_MICROMAP_FEATURES = new VulkanPNextStruct(org.lwjgl.vulkan.VkPhysicalDeviceOpacityMicromapFeaturesEXT.class);
 
     /** The extensions were requested at device creation (config was on/debug and the GPU has them). */
     private static boolean requested;
     static boolean positionFetch;
+    /** VK_EXT_opacity_micromap was requested at device creation (RTX 40 series and newer, rtOpacityMicromaps). */
+    private static boolean opacityMicromapsRequested;
     private static RayTracing instance;
 
     final VulkanDevice device;
     final VkDevice vk;
     final long vma;
     final int scratchAlignment;
+    /** Opacity micromaps for the terrain's alpha quads (null: not supported / off; the shaders' alpha test does it all). */
+    final RtOpacity opacity;
     private final ArrayDeque<Retired> retired = new ArrayDeque<>();
     final RtScene scene;
     private RtDebugView debugView;
@@ -102,7 +108,36 @@ public final class RayTracing {
             vkGetPhysicalDeviceProperties2(vk.getPhysicalDevice(), props);
             scratchAlignment = Math.max(256, asProps.minAccelerationStructureScratchOffsetAlignment());
         }
+        opacity = createOpacity();
         scene = new RtScene(this);
+    }
+
+    /** Null unless the device has VK_EXT_opacity_micromap enabled (and its setup works): then OMMs stay off. */
+    private RtOpacity createOpacity() {
+        if (!opacityMicromapsRequested) return null;
+        try {
+            if (!vk.getCapabilities().VK_EXT_opacity_micromap) {
+                RTBridge.LOGGER.warn("[RTBridge] Opacity micromaps: extension was requested but is not enabled on the device");
+                return null;
+            }
+            int maxLevel;
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                org.lwjgl.vulkan.VkPhysicalDeviceOpacityMicromapPropertiesEXT ommProps =
+                        org.lwjgl.vulkan.VkPhysicalDeviceOpacityMicromapPropertiesEXT.calloc(stack).sType$Default();
+                vkGetPhysicalDeviceProperties2(vk.getPhysicalDevice(), VkPhysicalDeviceProperties2.calloc(stack).sType$Default().pNext(ommProps.address()));
+                maxLevel = ommProps.maxOpacity4StateSubdivisionLevel();
+            }
+            if (maxLevel < 1) {
+                RTBridge.LOGGER.warn("[RTBridge] Opacity micromaps: device allows no 4-state subdivision ({}), off", maxLevel);
+                return null;
+            }
+            RtOpacity o = new RtOpacity(maxLevel);
+            RTBridge.LOGGER.info("[RTBridge] Opacity micromaps: on (4-state, subdivision up to {}, device max {})", o.maxLevel, maxLevel);
+            return o;
+        } catch (Throwable t) {
+            RTBridge.LOGGER.error("[RTBridge] Opacity micromaps disabled: setup failed", t);
+            return null;
+        }
     }
 
     // ---- device creation ---------------------------------------------------------------------------
@@ -141,8 +176,23 @@ public final class RayTracing {
                     positionFetch = true;
                 }
             }
+            opacityMicromapsRequested = false;
+            if (!DlssConfig.instance().rtOpacityMicromaps) {
+                RTBridge.LOGGER.info("[RTBridge] Opacity micromaps: off (rtOpacityMicromaps=false)");
+            } else if (!physicalDevice.hasDeviceExtension(OPACITY_MICROMAP_EXTENSION)) {
+                RTBridge.LOGGER.info("[RTBridge] Opacity micromaps: not supported by {} (RTX 40 series or newer); cutout blocks use the shader alpha test",
+                        physicalDevice.deviceName());
+            } else {
+                FeatureSet omm = new FeatureSet("RTBridge opacity micromaps", Set.of(OPACITY_MICROMAP_EXTENSION),
+                        Set.of(new VulkanFeature(OPACITY_MICROMAP_FEATURES, "micromap")));
+                if (omm.allFeaturesSupported(physicalDevice.vkPhysicalDevice())) {
+                    result = result.composite(omm);
+                    opacityMicromapsRequested = true;
+                }
+            }
             requested = true;
-            RTBridge.LOGGER.info("[RTBridge] Enabling ray tracing: {}{}", extensions, positionFetch ? " + " + POSITION_FETCH_EXTENSION : "");
+            RTBridge.LOGGER.info("[RTBridge] Enabling ray tracing: {}{}{}", extensions, positionFetch ? " + " + POSITION_FETCH_EXTENSION : "",
+                    opacityMicromapsRequested ? " + " + OPACITY_MICROMAP_EXTENSION : "");
             return result;
         } catch (Throwable t) {
             RTBridge.LOGGER.error("[RTBridge] Ray tracing disabled: could not prepare device features", t);
@@ -196,6 +246,7 @@ public final class RayTracing {
                 check(org.lwjgl.vulkan.VK12.vkWaitSemaphores(rt.vk, wait, 5_000_000_000L), "vkWaitSemaphores");
             }
             access.rtBridge$destroyQueue().close(); // everything queued is from finished submits now
+            HashCache.requestClear();
             long before = rt.scene.gpuBytes();
             rt.scene.freeForDimensionChange();
             while (!rt.retired.isEmpty()) rt.retired.pollFirst().release().run();

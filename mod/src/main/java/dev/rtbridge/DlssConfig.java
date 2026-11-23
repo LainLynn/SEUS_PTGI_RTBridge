@@ -78,6 +78,16 @@ final class DlssConfig {
             # (times this; also follows the pack's HELD_LIGHT). 0 = the pack's own held light (unshadowed, at the camera).
             rtHeldLight=1.0
 
+            # Experimental light reuse (ReSTIR DI) for the direct light from torches, light-emitting blocks and held
+            # lights: each pixel's pick competes with the one it kept from last frame (shadow rays decide). Less noise
+            # per frame, but the frames are correlated, so after the denoiser's temporal blending it is no cleaner
+            # and shimmers (measured offline, tools/ReuseSim.java). Costs one more shadow ray per pixel. Applies live.
+            rtLightReuse=false
+
+            # Hash-grid light cache (in development, stage 1: measures its cost, the picture does not change yet).
+            # Needs the patched pack with lib/HashCache.inc. Changing it reloads nothing by itself: reload the shader pack.
+            rtHashCache=true
+
             # Distant Horizons' terrain in the ray traced scene (beyond the vanilla chunks): distant mountains in
             # reflections (also of distant water), their shadows and bounce light. false = rays only see loaded chunks.
             rtDistantHorizons=true
@@ -85,6 +95,11 @@ final class DlssConfig {
             # How far out (blocks from the camera) Distant Horizons' terrain goes into the ray traced scene. Farther
             # costs GPU memory (and a little ray time); 256 .. 8192.
             rtDhDistance=4096
+
+            # Opacity micromaps for leaves, grass, flowers and other cutout blocks (RTX 40 series or newer; ignored on
+            # older GPUs): the RT cores learn which parts of those textures are solid and skip the alpha test there.
+            # Same picture, faster rays through foliage. Needs a game restart.
+            rtOpacityMicromaps=true
 
             # HDR output (HDR10) on an HDR display: the sun, sky, lava, torches and shiny highlights go brighter than
             # SDR white, up to hdrPeak. Needs HDR switched on for the display in the system settings and a game restart
@@ -116,7 +131,7 @@ final class DlssConfig {
             # mobs, Physics Mod debris), 2 = no sky light for rays that leave, 4 = no sunlight at ray hits, 8 = what GI
             # rays hit stays black (no bounce at all), 16 = the light cache's rays find nothing (no multi-bounce),
             # 32 = the light cache's rays get no sky light, 64 = what the light cache's rays hit stays black,
-            # 128 = the pixels taken for the first-person hand turn magenta.
+            # 128 = the pixels taken for the first-person hand turn magenta, 256 = the light cache's rays end after 3 blocks.
             rtGiDebug=0
 
             # Log GPU times and the presented frame rate every 15 seconds.
@@ -151,6 +166,8 @@ final class DlssConfig {
     float rtEmissiveBounce = 0.25f;
     float rtLavaLight = 3.0f;
     float rtHeldLight = 1.0f;
+    boolean rtLightReuse = false;
+    boolean rtHashCache = true;
     int rtGiDebug;
     float rtFireflyClamp = 0f;
     boolean hdr;
@@ -158,6 +175,9 @@ final class DlssConfig {
     float hdrSharpening = 1.0f, hdrUiBrightness = 1.0f;
     boolean rtDistantHorizons = true;
     int rtDhDistance = 4096;
+    /** Diagnostic, not written to the file: the debug view (rayTracing=debug) mirrored about this world Y (NaN: off). */
+    double rtDebugMirrorY = Double.NaN;
+    boolean rtOpacityMicromaps = true;
 
     private static DlssConfig instance;
 
@@ -193,8 +213,11 @@ final class DlssConfig {
         text = setLine(text, "rtEmissiveBounce", Float.toString(rtEmissiveBounce));
         text = setLine(text, "rtLavaLight", Float.toString(rtLavaLight));
         text = setLine(text, "rtHeldLight", Float.toString(rtHeldLight));
+        text = setLine(text, "rtLightReuse", Boolean.toString(rtLightReuse));
+        text = setLine(text, "rtHashCache", Boolean.toString(rtHashCache));
         text = setLine(text, "rtDistantHorizons", Boolean.toString(rtDistantHorizons));
         text = setLine(text, "rtDhDistance", Integer.toString(rtDhDistance));
+        text = setLine(text, "rtOpacityMicromaps", Boolean.toString(rtOpacityMicromaps));
         text = setLine(text, "rtGiDebug", Integer.toString(rtGiDebug));
         text = setLine(text, "rtFireflyClamp", Float.toString(rtFireflyClamp));
         text = setLine(text, "hdr", Boolean.toString(hdr));
@@ -250,12 +273,20 @@ final class DlssConfig {
             };
             logTiming = bool(p, "logTiming", false);
             boolean rtWasOn = rayTracing != 0;
-            rayTracing = switch (p.getProperty("rayTracing", "on").trim().toLowerCase()) {
+            String rtValue = p.getProperty("rayTracing", "on").trim().toLowerCase();
+            int rtPrevious = rayTracing;
+            rayTracing = switch (rtValue) {
                 case "on", "true" -> 1;
                 case "debug" -> 2;
-                case "shadows" -> 3;
-                default -> 0;
+                case "shadows", "shadow" -> 3;
+                case "off", "false" -> 0;
+                default -> -1;
             };
+            if (rayTracing < 0) {
+                // a typo (or a file saved halfway through an edit) must not switch ray tracing off
+                rayTracing = generation > 0 ? rtPrevious : 1;
+                RTBridge.LOGGER.warn("[RTBridge] Unknown rayTracing value '{}' (off, on, debug or shadows): keeping {}", rtValue, RAY_TRACING_NAMES[rayTracing]);
+            }
             try {
                 rtSunRadius = Math.max(0f, Math.min(5f, Float.parseFloat(p.getProperty("rtSunRadius", "0.27").trim())));
             } catch (NumberFormatException e) {
@@ -294,13 +325,22 @@ final class DlssConfig {
                 rtHeldLight = 1.0f;
             }
             rtDistantHorizons = bool(p, "rtDistantHorizons", true);
+            rtLightReuse = bool(p, "rtLightReuse", false);
+            rtHashCache = bool(p, "rtHashCache", true);
+            rtOpacityMicromaps = bool(p, "rtOpacityMicromaps", true);
+            try {
+                String mirror = p.getProperty("rtDebugMirrorY", "").trim();
+                rtDebugMirrorY = mirror.isEmpty() ? Double.NaN : Double.parseDouble(mirror);
+            } catch (NumberFormatException e) {
+                rtDebugMirrorY = Double.NaN;
+            }
             try {
                 rtDhDistance = Math.max(256, Math.min(8192, Integer.parseInt(p.getProperty("rtDhDistance", "4096").trim())));
             } catch (NumberFormatException e) {
                 rtDhDistance = 4096;
             }
             float oldRatio = hdrPeak / (float) hdrPaperWhite;
-            rtGiDebug = intIn(p, "rtGiDebug", 0, 0, 255);
+            rtGiDebug = intIn(p, "rtGiDebug", 0, 0, 511);
             float oldFirefly = rtFireflyClamp;
             rtFireflyClamp = floatIn(p, "rtFireflyClamp", 0f, 0f, 100f);
             boolean fireflyChanged = oldFirefly != rtFireflyClamp;
@@ -313,7 +353,7 @@ final class DlssConfig {
             generation++;
             // HDR: the pack's tone mapping uses peak / paper white (RTBRIDGE_HDR_RATIO): reload it on a change.
             if (generation > 1 && ((hdrRatioChanged && Hdr.packHdr()) || (fireflyChanged && rayTracing != 0))) {
-                net.minecraft.client.Minecraft.getInstance().execute(() -> {
+                net.minecraft.client.Minecraft.getInstance().schedule(() -> { // queued: execute() runs at once on the render thread, mid-frame
                     try {
                         net.irisshaders.iris.Iris.reload();
                     } catch (Exception e) {
@@ -323,7 +363,7 @@ final class DlssConfig {
             }
             // The pack's RT options are compiled in only while ray tracing is on (RTBRIDGE_RT): reload it on a switch.
             if (generation > 1 && rtWasOn != (rayTracing != 0)) {
-                net.minecraft.client.Minecraft.getInstance().execute(() -> {
+                net.minecraft.client.Minecraft.getInstance().schedule(() -> { // queued: execute() runs at once on the render thread, mid-frame
                     try {
                         net.irisshaders.iris.Iris.reload();
                     } catch (Exception e) {

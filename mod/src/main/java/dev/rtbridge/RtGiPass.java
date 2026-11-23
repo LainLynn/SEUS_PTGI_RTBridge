@@ -53,7 +53,8 @@ final class RtGiPass {
     /** The pack's default TORCHLIGHT_COLOR_TEMPERATURE (torch / lantern light box colour). */
     private static final int TORCH_KELVIN = 3000;
 
-    private static final String SHADER = """
+    // (in pieces: one Java string constant holds at most 64 KiB)
+    private static final String SHADER = String.join("", """
             #version 460
             #extension GL_EXT_ray_query : require
             #extension GL_EXT_buffer_reference : require
@@ -183,6 +184,7 @@ final class RtGiPass {
             }
 
             const int MAX_GLOW = 4, MAX_TINT = 6;
+
 
             // Direct light from the small light sources (torches, lanterns, candles: the light boxes). The pack only
             // gets their light when a GI ray happens to hit one (rare: noisy, and shadows come out as soft blobs);
@@ -330,16 +332,19 @@ final class RtGiPass {
             }
 
             // Direct light from the light boxes (torches, lanterns, candles: flag 16) and the light-emitting blocks
-            // (flag 32) in the 3x3x3 sections around the surface: one of them is picked (chance by its unshadowed
-            // contribution x brightness factor) and a shadow ray traced to it. Result in light box glow units.
-            vec3 directLight(vec3 o, vec3 n, uint seed, uint entityMask, bool torches, bool emitters, bool held, vec3 pom, int pomCode) {
+            // (flag 32) in the 3x3x3 sections around the surface, and the held lights (flag 64): one of them is picked
+            // (chance by its unshadowed contribution x brightness factor: its weight). wSum = the sum of the weights;
+            // selTarget = the picked light's weight without the subset scale (its ReSTIR target, see lightTarget).
+            // A light is (kind, section, index): 0 light box (index in the section's glow records), 1 light-emitting
+            // block (emitter records), 2 held light (index in this frame's held records; section unused).
+            void pickLight(vec3 o, vec3 n, inout uint rng, bool torches, bool emitters, bool held,
+                           out int selKind, out ivec3 selSection, out uint selIndex, out float wSum, out float selTarget) {
                 ivec3 s0 = ivec3(floor(o)) >> 4;
-                float wSum = 0.0;
-                vec3 selCentre = vec3(0.0);
-                uvec2 selData = uvec2(0u);
-                ivec3 selSection = ivec3(0);
-                uint selIndex = 0u, rng = seed;
-                int selKind = 0; // 0: light box, 1: light-emitting block, 2: held light
+                wSum = 0.0;
+                selTarget = 0.0;
+                selSection = ivec3(0);
+                selIndex = 0u;
+                selKind = 0;
                 int budget = EMITTER_BUDGET;
                 // held light sources (HeldLights): like a light box / block of their kind at the hand
                 uint heldCount = held ? min(pc.heldCount, 16u) : 0u;
@@ -357,10 +362,9 @@ final class RtGiPass {
                     wSum += w;
                     rng = hash(rng + 0x9e3779b9u);
                     if (float(rng >> 8) * (1.0 / 16777216.0) * wSum < w) {
-                        selCentre = centre;
-                        selData = pc.heldLights;
                         selIndex = i;
                         selKind = 2;
+                        selTarget = w;
                     }
                 } // emitter records looked at (bounds the cost in the middle of many)
                 for (int dy = -1; dy <= 1; dy++) for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) {
@@ -394,10 +398,10 @@ final class RtGiPass {
                         wSum += w;
                         rng = hash(rng + 0x9e3779b9u);
                         if (float(rng >> 8) * (1.0 / 16777216.0) * wSum < w) { // [0, 1): the first one is always taken
-                            selCentre = centre;
-                            selData = e.glow;
+                            selSection = s;
                             selIndex = i;
                             selKind = 0;
+                            selTarget = w / subsetScale;
                         }
                     }
                     count = emitters && budget > 0 ? min(e.emitterCount, EMITTER_MAX_PER_SECTION) : 0u;
@@ -419,14 +423,39 @@ final class RtGiPass {
                         wSum += w;
                         rng = hash(rng + 0x9e3779b9u);
                         if (float(rng >> 8) * (1.0 / 16777216.0) * wSum < w) { // [0, 1): the first one is always taken
-                            selData = e.emitters;
                             selSection = s;
                             selIndex = i;
                             selKind = 1;
+                            selTarget = w;
                         }
                     }
                 }
-                if (wSum <= 0.0 || selData == uvec2(0u)) return vec3(0.0);
+            }
+
+            // A light's colour x what of it reaches o (one shadow ray to a random point on it: blockers, stained glass,
+            // POM self-shadowing), without its weight. blocked: nothing of it arrives.
+            vec3 shadeLight(int selKind, ivec3 selSection, uint selIndex, vec3 o, vec3 n, uint rng, uint entityMask, vec3 pom, int pomCode,
+                            out bool blocked) {
+                blocked = true;
+                uvec2 selData = uvec2(0u);
+                vec3 selCentre = vec3(0.0);
+                if (selKind == 2) {
+                    selData = pc.heldLights;
+                    HeldData hd = HeldData(selData);
+                    uint b = selIndex * 16u;
+                    selCentre = uintBitsToFloat(uvec3(hd.data[b], hd.data[b + 1u], hd.data[b + 2u]));
+                } else {
+                    int slot;
+                    if (!sectionSlot(selSection, slot)) return vec3(0.0);
+                    SectionEntry e = sectionEntry(uint(slot));
+                    if (selKind == 0) {
+                        selData = e.glow;
+                        uint corner = GlowData(e.glow).data[selIndex * 4u + 3u];
+                        selCentre = vec3(selSection * 16 + ivec3(corner & 63u, (corner >> 6) & 63u, (corner >> 12) & 63u) - 16) + 0.5;
+                    } else {
+                        selData = e.emitters;
+                    }
+                }
                 vec3 colour, target;
                 float tEnd;
                 vec3 passLo = vec3(1e30), passHi = vec3(-1e30); // shadow rays pass hits in here (a held light's holder)
@@ -484,7 +513,7 @@ final class RtGiPass {
                 float pomLit = pomCode >= 2 ? pomShadow(pom.xy, pom.z, pomCode, L, n) : 1.0;
                 if (pomLit <= 0.0) return vec3(0.0);
                 colour *= pomLit;
-                if (tEnd <= 1e-3) return colour * wSum; // inside the light's own block
+                if (tEnd <= 1e-3) { blocked = false; return colour; } // inside the light's own block
                 vec3 through = vec3(1.0);
                 rayQueryEXT sq;
                 rayQueryInitializeEXT(sq, tlas, gl_RayFlagsTerminateOnFirstHitEXT, MASK_TRIANGLES | entityMask, o, 0.0, L, tEnd);
@@ -499,11 +528,195 @@ final class RtGiPass {
                     else if (kind == CANDIDATE_TINT) through *= tint;
                 }
                 if (rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT) return vec3(0.0);
-                // one sample for all the lights: the picked light's colour x the sum of the weights (the weights carry
-                // the brightness factors and the geometry, the pick chance cancels them)
-                return colour * through * wSum;
+                blocked = false;
+                return colour * through;
             }
 
+            // One sample for all the lights: the picked light's colour x the sum of the weights (the weights carry the
+            // brightness factors and the geometry, the pick chance cancels them). Result in light box glow units.
+            vec3 directLight(vec3 o, vec3 n, uint seed, uint entityMask, bool torches, bool emitters, bool held, vec3 pom, int pomCode) {
+                uint rng = seed;
+                int kind;
+                ivec3 section;
+                uint index;
+                float wSum, target;
+                pickLight(o, n, rng, torches, emitters, held, kind, section, index, wSum, target);
+                if (wSum <= 0.0 || target <= 0.0) return vec3(0.0);
+                bool blocked;
+                return shadeLight(kind, section, index, o, n, rng, entityMask, pom, pomCode, blocked) * wSum;
+            }
+            """, """
+            // ---- ReSTIR DI (primary GI pixels; on when ru.buffers.zw is set) -----------------------------------------
+            // Every pixel keeps the light it picked (a reservoir: the light, its contribution weight W, how many
+            // samples M it stands for). Next frame the pixel's fresh pick and its own reservoir (found by
+            // reprojection, same surface) compete: each gets a shadow ray, and its target is its unshadowed
+            // contribution x (1 if the ray got through, VIS_FLOOR if not) - so a pixel in one light's shadow
+            // learns to pick the lights that reach it. The winner lights the pixel with its ray and is kept.
+            // Both candidates sit on the same surface, so the balance heuristic is just M_i / sum M: no bias.
+            // (Tested offline against 3 neighbours + target-only weights - 19% too dark in shadows and blotchy - and
+            // neighbours with visibility rays - white blow-outs; VIS_FLOOR 0.1 keeps soft shadow edges unbiased.)
+            // A light is re-read from the live section records every time, so a removed torch drops out at once.
+            layout(set = 0, binding = 12, std140) uniform ReuseBlock {
+                mat4 prevViewProj;  // last frame's pack projection x modelview (camera-relative position -> clip)
+                vec4 camDelta;      // camera position now - last frame (xyz)
+                vec4 prevJitter;    // last frame's screen.xy (jitter offset)
+                ivec4 originShift;  // last frame's TLAS origin - this frame's (blocks; multiples of 16); w: M cap
+                uvec4 buffers;      // reservoirs: last frame's (xy), this frame's (zw); zw = 0: no reuse
+                ivec4 cfg;          // x: last frame's reservoirs usable, y: neighbours looked at, z: their radius (pixels)
+            } ru;
+            struct Reservoir { ivec3 section; uint info; vec3 surface; float W; uint normal; float M; uint pad0; uint pad1; };
+            layout(buffer_reference, std430, buffer_reference_align = 16) buffer Reservoirs { Reservoir r[]; };
+            const uint RES_VALID = 0x80000000u; // info: valid | index << 8 | kind
+
+            vec2 octEncode(vec3 n) {
+                vec3 a = n / (abs(n.x) + abs(n.y) + abs(n.z));
+                return a.z >= 0.0 ? a.xy : (1.0 - abs(a.yx)) * vec2(a.x >= 0.0 ? 1.0 : -1.0, a.y >= 0.0 ? 1.0 : -1.0);
+            }
+
+            vec3 octDecode(vec2 e) {
+                vec3 v = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+                if (v.z < 0.0) v.xy = (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+                return normalize(v);
+            }
+
+            // A light's target at a surface: the weight pickLight gives it there (without the subset scale), 0 if the
+            // light is gone or out of reach (outside the 3x3x3 sections, past its range, its kind switched off).
+            float lightTarget(int kind, ivec3 section, uint index, vec3 o, vec3 n, bool torches, bool emitters, bool held) {
+                if (kind == 2) {
+                    if (!held || index >= min(pc.heldCount, 16u)) return 0.0;
+                    HeldData hd = HeldData(pc.heldLights);
+                    uint b = index * 16u;
+                    vec3 d = uintBitsToFloat(uvec3(hd.data[b], hd.data[b + 1u], hd.data[b + 2u])) - o;
+                    float dist2 = dot(d, d);
+                    if (dist2 > HELD_RANGE * HELD_RANGE) return 0.0;
+                    float w = torchWeight(d, dist2, n) * ((hd.data[b + 3u] & 0xFFu) == 1u ? pc.emitterScale : pc.torchScale) * pc.heldScale
+                            * rangeFade(dist2, HELD_RANGE);
+                    if (hd.data[b + 4u] == 10u || hd.data[b + 4u] == 11u) w *= pc.lavaScale;
+                    return max(w, 0.0);
+                }
+                if (any(greaterThan(abs(section - (ivec3(floor(o)) >> 4)), ivec3(1)))) return 0.0;
+                int slot;
+                if (!sectionSlot(section, slot)) return 0.0;
+                SectionEntry e = sectionEntry(uint(slot));
+                if (kind == 0) {
+                    if (!torches || index >= min(e.glowCount, TORCH_MAX_PER_SECTION)) return 0.0;
+                    uint corner = GlowData(e.glow).data[index * 4u + 3u];
+                    vec3 centre = vec3(section * 16 + ivec3(corner & 63u, (corner >> 6) & 63u, (corner >> 12) & 63u) - 16) + 0.5;
+                    vec3 d = centre - o;
+                    float dist2 = dot(d, d);
+                    if (dist2 > TORCH_RANGE * TORCH_RANGE) return 0.0;
+                    return max(torchWeight(d, dist2, n) * pc.torchScale * rangeFade(dist2, TORCH_RANGE), 0.0);
+                }
+                if (!emitters || index >= min(e.emitterCount, EMITTER_MAX_PER_SECTION)) return 0.0;
+                EmitterData m = EmitterData(e.emitters);
+                uint base = index * 6u;
+                uint faces = m.data[base] >> 24;
+                vec3 lo, hi;
+                emitterBox(m, base, section, lo, hi);
+                vec3 near = clamp(o, lo, hi) - o;
+                if (dot(near, near) > EMITTER_RANGE * EMITTER_RANGE) return 0.0;
+                float w = 0.0;
+                for (int f = 0; f < 6; f++) if ((faces & (1u << f)) != 0u) w += faceWeight(o, n, lo, hi, f);
+                w *= pc.emitterScale * rangeFade(dot(near, near), EMITTER_RANGE);
+                uint eid = m.data[base] & 0xFFFFu;
+                if (eid == 10u || eid == 11u) w *= pc.lavaScale;
+                return max(w, 0.0);
+            }
+
+            bool reuseOn() {
+                return ru.buffers.zw != uvec2(0u);
+            }
+
+            void clearReservoir(uint idx) {
+                if (reuseOn()) Reservoirs(ru.buffers.zw).r[idx].info = 0u;
+            }
+
+            const float VIS_FLOOR = 0.1;
+
+            // The direct light of a primary GI pixel with reuse (idx: its reservoir; w: its camera-relative surface
+            // position, for the reprojection).
+            vec3 directLightReuse(uint idx, vec3 w, vec3 o, vec3 n, uint seed, uint entityMask, bool torches, bool emitters, bool held,
+                                  vec3 pom, int pomCode) {
+                uint rng = seed;
+                // candidate 0: the pixel's own fresh pick (M = 1, W = wSum / its unshadowed weight)
+                int k0;
+                ivec3 s0;
+                uint i0;
+                float wSum0, p0;
+                pickLight(o, n, rng, torches, emitters, held, k0, s0, i0, wSum0, p0);
+                bool has0 = wSum0 > 0.0 && p0 > 0.0;
+                float W0 = has0 ? wSum0 / p0 : 0.0;
+                // candidate 1: last frame's reservoir of this surface
+                bool has1 = false;
+                int k1 = 0;
+                ivec3 s1 = ivec3(0);
+                uint i1 = 0u;
+                float W1 = 0.0, M1 = 0.0, p1 = 0.0, mCap = float(ru.originShift.w);
+                if (ru.cfg.x != 0) {
+                    vec4 clip = ru.prevViewProj * vec4(w + ru.camDelta.xyz, 1.0);
+                    if (clip.w > 1e-4) {
+                        // last frame's pixel (the inverse of worldPosAt with last frame's jitter; integers = pixel centres)
+                        vec2 coord = (clip.xy / clip.w + 1.0) * 0.25;
+                        ivec2 pp = ivec2(floor((coord + ru.prevJitter.xy * 0.5) / pc.screen.zw - 0.5 + 0.5));
+                        if (all(greaterThanEqual(pp, ivec2(0))) && all(lessThan(pp, pc.region.xy))) {
+                            Reservoir r = Reservoirs(ru.buffers.xy).r[uint(pp.y) * uint(pc.region.x) + uint(pp.x)];
+                            if ((r.info & RES_VALID) != 0u && r.M > 0.0 && r.W > 0.0 && !isinf(r.W)) {
+                                vec3 dp = r.surface + vec3(ru.originShift.xyz) - o;
+                                vec3 sn = octDecode(unpackSnorm2x16(r.normal));
+                                float dist = length(w), reach = 0.25 + dist * 0.02;
+                                // the same surface: facing the same way, on the same plane, close by
+                                if (dot(sn, n) > 0.9 && abs(dot(dp, n)) < 0.03 + dist * 0.003 && dot(dp, dp) < reach * reach) {
+                                    k1 = int(r.info & 3u);
+                                    i1 = (r.info >> 8) & 0xFFu;
+                                    s1 = r.section + ru.originShift.xyz / 16;
+                                    p1 = lightTarget(k1, s1, i1, o, n, torches, emitters, held);
+                                    has1 = p1 > 0.0;
+                                    W1 = r.W;
+                                    M1 = min(r.M, mCap);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!has0 && !has1) {
+                    clearReservoir(idx);
+                    return vec3(0.0);
+                }
+                float mTot = 1.0 + (has1 ? M1 : 0.0);
+                // a shadow ray each; target = unshadowed weight x visibility (VIS_FLOOR when blocked)
+                bool b0 = true, b1 = true;
+                vec3 c0 = vec3(0.0), c1 = vec3(0.0);
+                float g0 = 0.0, g1 = 0.0, t0 = 0.0, t1 = 0.0;
+                if (has0) {
+                    c0 = shadeLight(k0, s0, i0, o, n, rng, entityMask, pom, pomCode, b0);
+                    t0 = p0 * (b0 ? VIS_FLOOR : 1.0);
+                    g0 = (1.0 / mTot) * t0 * W0;
+                }
+                if (has1) {
+                    c1 = shadeLight(k1, s1, i1, o, n, hash(rng + 0x5bd1e995u), entityMask, pom, pomCode, b1);
+                    t1 = p1 * (b1 ? VIS_FLOOR : 1.0);
+                    g1 = (M1 / mTot) * t1 * W1;
+                }
+                float gSum = g0 + g1;
+                if (!(gSum > 0.0) || isinf(gSum)) {
+                    clearReservoir(idx);
+                    return vec3(0.0);
+                }
+                rng = hash(rng + 0x9e3779b9u);
+                bool take1 = float(rng >> 8) * (1.0 / 16777216.0) * gSum < g1;
+                int kind = take1 ? k1 : k0;
+                ivec3 section = take1 ? s1 : s0;
+                uint index = take1 ? i1 : i0;
+                float tSel = take1 ? t1 : t0, pSel = take1 ? p1 : p0;
+                bool blocked = take1 ? b1 : b0;
+                vec3 c = take1 ? c1 : c0;
+                float W = gSum / tSel;
+                Reservoirs(ru.buffers.zw).r[idx] = Reservoir(section, RES_VALID | (index << 8) | uint(kind), o, W,
+                        packSnorm2x16(octEncode(n)), min(mTot, mCap), 0u, 0u);
+                // f = colour x unshadowed weight x what arrives (the winner's own ray)
+                return blocked ? vec3(0.0) : c * pSel * W;
+            }
+            """, """
             void main() {
                 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
                 if (p.x >= pc.region.x || p.y >= pc.region.y) return;
@@ -517,6 +730,8 @@ final class RtGiPass {
                 vec3 pomHit = vec3(0.0); // POM hit atlas coordinate, height (GI)
                 int pomCode = 0;
                 vec3 torchNormal = vec3(0.0);
+                vec3 surfaceW = vec3(0.0); // camera-relative surface position (GI: the reuse's reprojection)
+                uint resIdx = uint(p.y) * uint(pc.region.x) + uint(p.x);
                 if (cache) {
                     // The pack's light cache: one cell per pixel over the whole screen (deferred1's request:
                     // w = 1 trace, w = 0.5 not this frame; colortex13 = cell centre, camera-relative).
@@ -533,18 +748,25 @@ final class RtGiPass {
                     // floor(size/2)+1 (HalfScreen), so the request for G-buffer pixel p sits one row further up.
                     q = p + ivec2(0, pc.region.y + 1);
                     vec4 request = imageLoad(img12, q);
-                    if (request.w < 0.5 || request.w > 1.5) return; // no ray asked for: the pack uses its voxel walk
+                    if (request.w < 0.5 || request.w > 1.5) { // no ray asked for: the pack uses its voxel walk
+                        if (mode == 0) clearReservoir(resIdx);
+                        return;
+                    }
                     hand = texelFetch(handDepth, p, 0).r != texelFetch(noHandDepth, p, 0).r;
                     // Distant Horizons' water (reflections): not in the depth buffer; the pack hands over its position
                     // (camera-relative, w = 1) instead of the start offset
                     vec4 start = imageLoad(img13, q);
                     bool absolute = reflection && start.w > 0.5;
-                    if (!absolute && texelFetch(depthTex, p, 0).r <= 0.0) return;
+                    if (!absolute && texelFetch(depthTex, p, 0).r <= 0.0) {
+                        if (mode == 0) clearReservoir(resIdx);
+                        return;
+                    }
 
                     dir = normalize(request.xyz);
                     // Start off the surface: the position rebuilt from depth is not exact, and unlike the pack's voxel
                     // walk (which always leaves its first block) a hardware ray can hit the surface it starts on.
                     vec3 w = absolute ? start.xyz : worldPos(p);
+                    surfaceW = w;
                     vec3 dx0 = w - worldPos(p - ivec2(1, 0)), dx1 = worldPos(p + ivec2(1, 0)) - w;
                     vec3 dy0 = w - worldPos(p - ivec2(0, 1)), dy1 = worldPos(p + ivec2(0, 1)) - w;
                     vec3 dx = (dot(dx0, dx0) < dot(dx1, dx1) && dot(dx0, dx0) > 1e-12) || dot(dx1, dx1) <= 1e-12 ? dx0 : dx1;
@@ -605,8 +827,11 @@ final class RtGiPass {
                 bool cacheOff = cache && (dbg & 16) != 0;
                 if (cache && (dbg & 32) != 0) dbg |= 2;
                 uint entityMask = !cache && !hand && (dbg & 1) == 0 ? MASK_ENTITY : 0u;
+                // rtGiDebug 256: light cache rays end after 3 blocks (leak hunting: a ray that escapes a sealed room
+                // through a seam travels on; one that stays inside a small room hits within a few blocks)
+                float rayEnd = cache && (dbg & 256) != 0 ? 3.0 : pc.cameraOffset.w;
                 rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, (reflection ? MASK_TRIANGLES : MASK_TRIANGLES | MASK_GLOW) | entityMask,
-                        origin, 0.0, dir, pc.cameraOffset.w);
+                        origin, 0.0, dir, rayEnd);
                 while (rayQueryProceedEXT(rq)) {
                     uint custom = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
                     if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
@@ -656,10 +881,13 @@ final class RtGiPass {
                     glow += glowC[i] * through;
                 }
                 if (cache && (pc.region.w & 16) != 0) glow *= pc.torchBounce;
+                bool reuse = mode == 0 && !hand && reuseOn();
                 if (torches || emitters || held) {
                     uint torchSeed = hash(uint(p.x) * 2654435761u + hash(uint(p.y) * 40503u + uint(pc.region.z) * 9176u));
-                    glow += directLight(origin, torchNormal, torchSeed, entityMask, torches, emitters, held, pomHit, pomCode);
+                    if (reuse) glow += directLightReuse(resIdx, surfaceW, origin, torchNormal, torchSeed, entityMask, torches, emitters, held, pomHit, pomCode);
+                    else glow += directLight(origin, torchNormal, torchSeed, entityMask, torches, emitters, held, pomHit, pomCode);
                 }
+                if (mode == 0 && (!reuse || !(torches || emitters || held))) clearReservoir(resIdx);
                 // rtGiDebug 128: the pixels taken for the first-person hand (their GI turns magenta)
                 if ((dbg & 128) != 0 && hand && !cache && !reflection) glow += vec3(30.0, 0.0, 30.0);
                 vec3 transmittance;
@@ -826,7 +1054,7 @@ final class RtGiPass {
                 imageStore(img14, q, vec4(tint, nOut.y)); // albedo multiplier (tint x glass)
                 imageStore(img15, q, vec4(glow, nOut.z));
             }
-            """;
+            """);
 
     private final RayTracing rt;
     private final boolean reflection;
@@ -852,7 +1080,7 @@ final class RtGiPass {
                     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
+                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
             VkDescriptorSetLayoutBinding.Buffer bindings = VkDescriptorSetLayoutBinding.calloc(types.length, stack);
             for (int i = 0; i < types.length; i++)
                 bindings.get(i).binding(i).descriptorType(types[i]).descriptorCount(i == 7 ? EntityCapture.MAX_TEXTURES : 1)
@@ -875,7 +1103,7 @@ final class RtGiPass {
             sizes.get(0).type(VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR).descriptorCount(64);
             sizes.get(1).type(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(64 * (5 + EntityCapture.MAX_TEXTURES));
             sizes.get(2).type(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(256);
-            sizes.get(3).type(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(64);
+            sizes.get(3).type(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(128);
             RayTracing.check(vkCreateDescriptorPool(rt.vk, VkDescriptorPoolCreateInfo.calloc(stack).sType$Default()
                     .flags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT).maxSets(64).pPoolSizes(sizes), null, out), "vkCreateDescriptorPool");
             descriptorPool = out.get(0);
@@ -900,7 +1128,16 @@ final class RtGiPass {
             shaderc_compile_options_set_optimization_level(options, shaderc_optimization_level_performance);
             shaderc_compile_options_add_macro_definition(options, "TORCH_KELVIN", TORCH_KELVIN + ".0");
             if (positionFetch) shaderc_compile_options_add_macro_definition(options, "POSITION_FETCH", "1");
-            long result = shaderc_compile_into_spv(compiler, SHADER, shaderc_compute_shader, "rtbridge_rt_gi.comp", "main", options);
+            // (source from the heap: the String overload copies it onto LWJGL's 64 KiB thread stack, too small for it)
+            ByteBuffer source = MemoryUtil.memUTF8(SHADER, false), name = MemoryUtil.memUTF8("rtbridge_rt_gi.comp"), entry = MemoryUtil.memUTF8("main");
+            long result;
+            try {
+                result = shaderc_compile_into_spv(compiler, source, shaderc_compute_shader, name, entry, options);
+            } finally {
+                MemoryUtil.memFree(source);
+                MemoryUtil.memFree(name);
+                MemoryUtil.memFree(entry);
+            }
             try {
                 if (shaderc_result_get_compilation_status(result) != shaderc_compilation_status_success)
                     throw new IllegalStateException("ray traced GI shader: " + shaderc_result_get_error_message(result));
@@ -941,6 +1178,7 @@ final class RtGiPass {
         int renderW = fullW / 2, renderH = fullH / 2; // SEUS HRR: one quadrant per buffer section
         int traceW = mode == MODE_LIGHT_CACHE ? fullW : renderW, traceH = mode == MODE_LIGHT_CACHE ? fullH : renderH;
         int frame = SystemTimeUniforms.COUNTER.getAsInt();
+        if (mode == MODE_GI) HashCache.beforeGiShading(rt, cb, frame); // (the pack's GI shading and cache pass follow)
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
             // prepass colour writes (+ depth) -> this pass
@@ -959,7 +1197,7 @@ final class RtGiPass {
                 }
             });
 
-            VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(12, stack);
+            VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(13, stack);
             VkWriteDescriptorSetAccelerationStructureKHR asWrite = VkWriteDescriptorSetAccelerationStructureKHR.calloc(stack).sType$Default()
                     .pAccelerationStructures(stack.longs(scene.tlas()));
             writes.get(0).sType$Default().pNext(asWrite.address()).dstSet(set).dstBinding(0).descriptorCount(1)
@@ -1000,6 +1238,12 @@ final class RtGiPass {
             rt.recycle(rainBuffer);
             writes.get(11).sType$Default().dstSet(set).dstBinding(11).descriptorCount(1).descriptorType(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
                     .pBufferInfo(VkDescriptorBufferInfo.calloc(1, stack).buffer(rainBuffer.handle()).offset(0).range(RtRainPass.PARAMS_BYTES));
+            // ReSTIR DI's parameters (filled below; all zero = no reuse, the other modes)
+            RayTracing.Buffer reuseBuffer = rt.pooledBuffer(REUSE_BYTES, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
+            ByteBuffer reuseParams = MemoryUtil.memByteBuffer(reuseBuffer.mapped(), REUSE_BYTES);
+            MemoryUtil.memSet(reuseParams, 0);
+            writes.get(12).sType$Default().dstSet(set).dstBinding(12).descriptorCount(1).descriptorType(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                    .pBufferInfo(VkDescriptorBufferInfo.calloc(1, stack).buffer(reuseBuffer.handle()).offset(0).range(REUSE_BYTES));
             vkUpdateDescriptorSets(rt.vk, writes, null);
 
             Matrix4f viewInverse = new Matrix4f(CapturedRenderingState.INSTANCE.getGbufferModelView()).invert();
@@ -1059,6 +1303,14 @@ final class RtGiPass {
                     .putFloat(244, DlssConfig.instance().rtHeldLight * packOption("HELD_LIGHT"))
                     .putFloat(248, packOption("PARALLAX_DEPTH") * 0.2f)
                     .putFloat(252, DlssConfig.instance().rtLavaLight);
+            if (mode == MODE_GI && DlssConfig.instance().rtLightReuse && (torches || emitters || held)) {
+                fillReuse(cb, reuseParams, traceW, traceH, frame, cam, scene, pc.getFloat(160), pc.getFloat(164), projection,
+                        new Matrix4f(CapturedRenderingState.INSTANCE.getGbufferModelView()));
+            } else {
+                prevReuseValid = false;
+            }
+            rt.flush(reuseBuffer);
+            rt.recycle(reuseBuffer);
 
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, stack.longs(set), null);
@@ -1076,6 +1328,68 @@ final class RtGiPass {
             RTBridge.LOGGER.info("[RTBridge] Ray traced {}: first frame ({}x{} rays, depth fmt {}, block ids in the scene: {})",
                     MODE_NAMES[mode], traceW, traceH, VulkanConst.toVk(depth.getFormat()), scene.hasBlockIds());
         }
+    }
+
+    // ---- ReSTIR DI (GI pass) ----------------------------------------------------------------------------------
+
+    /** std140 ReuseBlock (see the shader): mat4, 3 x vec4, uvec4, ivec4. */
+    private static final int REUSE_BYTES = 144;
+    /** std430 Reservoir: ivec3 section, uint info, vec3 surface, float W, uint normal, float M, 2 x pad. */
+    private static final int RESERVOIR_BYTES = 48;
+    /** A reservoir counts for at most this many past samples (keeps old light picks from dominating). */
+    private static final int M_CAP = 10;
+    /** Neighbours of the reprojected pixel looked at, and their distance (GI pixels). */
+    /** Neighbours: none (tested offline: with unshadowed targets they add blotches, not noise reduction). */
+    private static final int REUSE_NEIGHBOURS = 0, REUSE_RADIUS = 0;
+    /** Last frame's and this frame's reservoirs (swapped every frame), one per traced pixel. */
+    private final RayTracing.Buffer[] reservoirs = new RayTracing.Buffer[2];
+    private int reservoirW, reservoirH, reservoirParity;
+    /** What last frame's reservoirs were written with (reprojection into them). */
+    private boolean prevReuseValid;
+    private int prevReuseFrame, prevOriginX, prevOriginY, prevOriginZ;
+    private double prevCamX, prevCamY, prevCamZ;
+    private float prevJitterX, prevJitterY;
+    private final Matrix4f prevViewProj = new Matrix4f();
+
+    private void fillReuse(VkCommandBuffer cb, ByteBuffer u, int traceW, int traceH, int frame, Vec3 cam, RtScene scene,
+                           float jitterX, float jitterY, Matrix4f projection, Matrix4f modelView) {
+        if (reservoirs[0] == null || reservoirW != traceW || reservoirH != traceH) {
+            for (int i = 0; i < 2; i++) {
+                rt.retire(reservoirs[i]);
+                reservoirs[i] = rt.createBuffer((long) traceW * traceH * RESERVOIR_BYTES,
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+                vkCmdFillBuffer(cb, reservoirs[i].handle(), 0, VK_WHOLE_SIZE, 0); // all invalid
+            }
+            RtScene.memoryBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+            reservoirW = traceW;
+            reservoirH = traceH;
+            prevReuseValid = false;
+            RTBridge.LOGGER.info("[RTBridge] Light reuse (ReSTIR DI): {}x{} reservoirs ({} MB)", traceW, traceH,
+                    2L * traceW * traceH * RESERVOIR_BYTES / (1024 * 1024));
+        }
+        reservoirParity ^= 1;
+        RayTracing.Buffer current = reservoirs[reservoirParity], previous = reservoirs[reservoirParity ^ 1];
+        boolean usable = prevReuseValid && prevReuseFrame == frame - 1;
+        prevViewProj.get(0, u);
+        u.putFloat(64, (float) (cam.x - prevCamX)).putFloat(68, (float) (cam.y - prevCamY)).putFloat(72, (float) (cam.z - prevCamZ));
+        u.putFloat(80, prevJitterX).putFloat(84, prevJitterY);
+        u.putInt(96, prevOriginX - scene.originX()).putInt(100, prevOriginY - scene.originY()).putInt(104, prevOriginZ - scene.originZ())
+                .putInt(108, M_CAP);
+        u.putLong(112, previous.address()).putLong(120, current.address());
+        u.putInt(128, usable ? 1 : 0).putInt(132, REUSE_NEIGHBOURS).putInt(136, REUSE_RADIUS);
+        // for next frame
+        prevViewProj.set(projection).mul(modelView);
+        prevCamX = cam.x;
+        prevCamY = cam.y;
+        prevCamZ = cam.z;
+        prevJitterX = jitterX;
+        prevJitterY = jitterY;
+        prevOriginX = scene.originX();
+        prevOriginY = scene.originY();
+        prevOriginZ = scene.originZ();
+        prevReuseFrame = frame;
+        prevReuseValid = true;
     }
 
     /** Reflection rays: far enough for Distant Horizons' terrain when it is in the scene. */
@@ -1140,6 +1454,7 @@ final class RtGiPass {
     }
 
     void destroy() {
+        for (int i = 0; i < 2; i++) if (reservoirs[i] != null) rt.destroyBuffer(reservoirs[i]);
         if (depthView != 0) vkDestroyImageView(rt.vk, depthView, null);
         vkDestroySampler(rt.vk, nearestSampler, null);
         vkDestroyDescriptorPool(rt.vk, descriptorPool, null);

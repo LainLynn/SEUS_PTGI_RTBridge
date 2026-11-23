@@ -36,9 +36,9 @@ final class RtDebugView {
             layout(set = 0, binding = 1, rgba8) uniform writeonly image2D outImage;
             layout(push_constant) uniform Params {
                 mat4 viewToWorld;   // camera rotation only
-                vec4 projection;    // 1/P00, 1/P11, unused, max distance
-                vec4 origin;        // camera position relative to the TLAS origin block
-                ivec4 size;         // width, height, has scene, unused
+                vec4 projection;    // 1/P00, 1/P11, mirrored (0 / 1), max distance
+                vec4 origin;        // camera position relative to the TLAS origin block, w: mirror height (same frame)
+                ivec4 size;         // width, height, has scene, first Distant Horizons instance
             } pc;
 
             void main() {
@@ -47,12 +47,28 @@ final class RtDebugView {
                 vec2 ndc = (vec2(pixel) + 0.5) / vec2(pc.size.xy) * 2.0 - 1.0;
                 vec3 viewDir = normalize(vec3(ndc.x * pc.projection.x, ndc.y * pc.projection.y, -1.0));
                 vec3 dir = normalize(mat3(pc.viewToWorld) * viewDir);
+                vec3 rayOrigin = pc.origin.xyz;
+                // rtDebugMirrorY: what a reflection off a flat surface at that height sees (the view mirrored about it)
+                // (the rays start where they cross that height, as reflection rays start on the water; above the
+                // horizon nothing reflects: black)
+                float tStart = 0.02;
+                bool mirrorSky = false;
+                if (pc.projection.z != 0.0) {
+                    if (dir.y >= -1e-4) mirrorSky = true;
+                    else {
+                        tStart = (pc.origin.w - rayOrigin.y) / dir.y;
+                        dir.y = -dir.y;
+                        rayOrigin.y = 2.0 * pc.origin.w - rayOrigin.y;
+                        tStart = max(tStart, 0.02);
+                    }
+                }
 
                 vec3 sky = mix(vec3(0.62, 0.72, 0.85), vec3(0.25, 0.45, 0.85), clamp(dir.y * 1.5, 0.0, 1.0));
                 vec3 color = sky;
-                if (pc.size.z != 0) {
+                if (mirrorSky) color = vec3(0.0);
+                else if (pc.size.z != 0) {
                     rayQueryEXT rq;
-                    rayQueryInitializeEXT(rq, tlas, gl_RayFlagsOpaqueEXT, 0xFF & ~0x04, pc.origin.xyz, 0.02, dir, pc.projection.w); // (not entities: the player's own model is around the camera)
+                    rayQueryInitializeEXT(rq, tlas, gl_RayFlagsOpaqueEXT, 0xFF & ~0x04, rayOrigin, tStart, dir, pc.projection.w); // (not entities: the player's own model is around the camera)
                     while (rayQueryProceedEXT(rq)) {}
                     if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
                         float t = rayQueryGetIntersectionTEXT(rq, true);
@@ -61,7 +77,8 @@ final class RtDebugView {
                         vec3 v[3];
                         rayQueryGetIntersectionTriangleVertexPositionsEXT(rq, true, v);
                         n = normalize(cross(v[1] - v[0], v[2] - v[0])); // instances only translate
-                        if (dot(n, dir) > 0.0) n = -n;
+                        bool backFace = dot(n, dir) > 0.0; // (the ray met the face from behind: from inside the terrain)
+                        if (backFace) n = -n;
                         vec3 base = abs(n.y) > 0.5 ? vec3(0.45, 0.75, 0.35) : (abs(n.x) > 0.5 ? vec3(0.80, 0.55, 0.35) : vec3(0.55, 0.60, 0.80));
                         float light = 0.45 + 0.55 * max(dot(n, normalize(vec3(0.35, 1.0, 0.2))), 0.0);
             #else
@@ -69,10 +86,15 @@ final class RtDebugView {
                         float light = 1.0;
             #endif
                         // block grid lines make the geometry readable
-                        vec3 hit = pc.origin.xyz + dir * t;
+                        vec3 hit = rayOrigin + dir * t;
                         vec3 f = abs(fract(hit + 0.5) - 0.5);
                         float edge = smoothstep(0.0, 0.03 + t * 0.0015, min(min(max(f.x, f.y), max(f.y, f.z)), max(f.x, f.z)));
                         color = base * light * mix(0.6, 1.0, edge);
+                        // Distant Horizons' terrain: tinted red
+                        if (rayQueryGetIntersectionInstanceIdEXT(rq, true) >= pc.size.w) color = mix(color, vec3(0.9, 0.15, 0.1), 0.6);
+            #ifdef POSITION_FETCH
+                        if (backFace) color = vec3(1.0, 0.0, 1.0); // back faces: magenta
+            #endif
                         color = mix(color, sky, clamp(t / pc.projection.w, 0.0, 1.0) * 0.4);
                     }
                 }
@@ -215,11 +237,12 @@ final class RtDebugView {
             Vec3 cam = Minecraft.getInstance().gameRenderer.mainCamera().position();
             ByteBuffer pc = stack.malloc(112);
             viewToWorld.get(0, pc);
-            pc.putFloat(64, 1f / projection.m00()).putFloat(68, 1f / projection.m11()).putFloat(72, 0f)
+            pc.putFloat(64, 1f / projection.m00()).putFloat(68, 1f / projection.m11()).putFloat(72, Double.isNaN(DlssConfig.instance().rtDebugMirrorY) ? 0f : 1f)
                     .putFloat(76, DlssConfig.instance().rtDistantHorizons ? Math.max(512f, DlssConfig.instance().rtDhDistance + 256f) : 512f);
             pc.putFloat(80, (float) (cam.x - scene.originX())).putFloat(84, (float) (cam.y - scene.originY()))
-                    .putFloat(88, (float) (cam.z - scene.originZ())).putFloat(92, 0f);
-            pc.putInt(96, w).putInt(100, h).putInt(104, hasScene ? 1 : 0).putInt(108, 0);
+                    .putFloat(88, (float) (cam.z - scene.originZ()))
+                    .putFloat(92, Double.isNaN(DlssConfig.instance().rtDebugMirrorY) ? 0f : (float) (DlssConfig.instance().rtDebugMirrorY - scene.originY()));
+            pc.putInt(96, w).putInt(100, h).putInt(104, hasScene ? 1 : 0).putInt(108, hasScene ? scene.dhFirstInstance() : Integer.MAX_VALUE);
 
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, stack.longs(set), null);

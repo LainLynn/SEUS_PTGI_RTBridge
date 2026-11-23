@@ -72,6 +72,8 @@ final class RtGlsl {
             // What a candidate (non-opaque) triangle does to a ray: alpha test against the block atlas; water passes;
             // stained / tinted glass, ice, honey, slime tint GI and reflection rays (sunlight passes them); GI rays
             // pass the pack's small light sources (their glow comes from the light boxes).
+            // Opacity micromaps (RtOpacity) commit hits on solid texels in hardware, without calling this: for every
+            // material RtOpacity.pureAlphaTest accepts, a texel with alpha > 0.1 must stay a HIT for every ray type.
             int candidateKind(uint custom, int geometry, int primitive, vec2 bc, int rayType, out vec3 tint) {
                 tint = vec3(1.0);
                 SectionEntry e = sectionEntry(custom);

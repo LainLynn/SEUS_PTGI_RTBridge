@@ -42,6 +42,14 @@ THE SOFTWARE.
 
 
 
+Vulkan specification reference code (opacity micromap indexing)
+---------------------------------------------------------------
+RtOpacity.curveIndex (the micro-triangle order of opacity micromaps) is adapted from the reference code in the
+Vulkan specification, VK_EXT_opacity_micromap appendix. Copyright (c) The Khronos Group Inc., licensed under the
+Creative Commons Attribution 4.0 International License (https://creativecommons.org/licenses/by/4.0/).
+Changes: translated from C++ to Java.
+
+
 SEUS PTGI HRR Test 2.1 and GFME
 -------------------------------
 SEUS is (c) Cody Darr (Sonic Ether) under the SEUS License; it is not included and must be downloaded from Sonic

@@ -1,0 +1,87 @@
+package dev.rtbridge;
+
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuBuffer;
+import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.VkBufferCopy;
+import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.system.MemoryStack;
+
+import static org.lwjgl.util.vma.Vma.vmaInvalidateAllocation;
+import static org.lwjgl.vulkan.VK10.*;
+
+/**
+ * Feasibility probe for a hash-grid light cache shared between the shader pack and the mod: the pack's light cache
+ * pass (program/deferred2_cache.glsl, RTBRIDGE_HASH_PROBE) writes the pack buffer bufferObject.7 with atomics; here,
+ * once per frame before that pass, last frame's contents are copied to a host buffer and the buffer is cleared (with
+ * a marker in [3] the pack echoes + 1 into [2]). The copy is read once the GPU is done with it and logged.
+ */
+final class HashProbe {
+    static final int PACK_BUFFER = 7, BYTES = 16, MARKER = 0x5EED;
+    private static final long LOG_EVERY_MS = 3000;
+    private static long lastLog, lastCopyFrame = -1;
+    private static int state = -1; // logged: 0 no buffer, 1 buffer found
+    private static int expectedW, expectedH;
+
+    private HashProbe() {
+    }
+
+    /** The pack's probe buffer (0: the pack has none). */
+    private static long packBuffer() {
+        try {
+            if (net.irisshaders.iris.Iris.getPipelineManager().getPipelineNullable()
+                    instanceof net.irisshaders.iris.pipeline.IrisRenderingPipeline pipeline && pipeline.getStorageBuffers() != null) {
+                var ssbo = pipeline.getStorageBuffers().getBuffer(PACK_BUFFER);
+                if (ssbo != null && ssbo.getSize() >= BYTES && ssbo.buffer() instanceof VulkanGpuBuffer vb && !vb.isClosed()) return vb.vkBuffer();
+            }
+        } catch (Throwable ignored) {
+            // no Iris pipeline (yet), or no such buffer
+        }
+        return 0L;
+    }
+
+    /** Before the pack's light cache pass (outside a render pass): read back last frame's values, clear for this one. */
+    static void beforeCachePass(RayTracing rt, VkCommandBuffer cb, int frame, int screenW, int screenH) {
+        long buffer = packBuffer();
+        int s = buffer != 0 ? 1 : 0;
+        if (s != state) {
+            state = s;
+            RTBridge.LOGGER.info("[RTBridge] Hash cache probe: pack buffer bufferObject.{} {}", PACK_BUFFER,
+                    s == 1 ? "found (copy + clear every frame)" : "not found (pack without the probe?)");
+        }
+        if (buffer == 0) return;
+        // last frame's light cache pass wrote it with atomics -> the copy and the clear
+        RtScene.memoryBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        long now = System.currentTimeMillis();
+        if (now - lastLog >= LOG_EVERY_MS && lastCopyFrame == frame - 1) {
+            lastLog = now;
+            RayTracing.Buffer readback = rt.createBuffer(BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                vkCmdCopyBuffer(cb, buffer, readback.handle(), VkBufferCopy.calloc(1, stack).srcOffset(0).dstOffset(0).size(BYTES));
+            }
+            int w = expectedW, h = expectedH, f = frame - 1;
+            rt.retire(() -> {
+                vmaInvalidateAllocation(rt.vma, readback.allocation(), 0, VK_WHOLE_SIZE);
+                long p = readback.mapped();
+                long count = MemoryUtil.memGetInt(p) & 0xFFFFFFFFL;
+                int maxX = MemoryUtil.memGetInt(p + 4), echo = MemoryUtil.memGetInt(p + 8), marker = MemoryUtil.memGetInt(p + 12);
+                boolean ok = count > 0 && echo == MARKER + 1 && marker == MARKER;
+                RTBridge.LOGGER.info("[RTBridge] Hash cache probe (frame {}): {} atomic adds from the pack's light cache pass (screen {}x{} = {}), "
+                                + "largest x {}, marker {} -> echo {} ({}): {}",
+                        f, count, w, h, (long) w * h, maxX, Integer.toHexString(marker), Integer.toHexString(echo),
+                        echo == MARKER + 1 ? "mod's clear seen by the pack" : "ordering NOT as expected", ok ? "OK" : "PROBLEM");
+                rt.destroyBuffer(readback);
+            });
+            RtScene.memoryBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        }
+        vkCmdFillBuffer(cb, buffer, 0, 12, 0);
+        vkCmdFillBuffer(cb, buffer, 12, 4, MARKER);
+        // the clear -> this frame's light cache pass
+        RtScene.memoryBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        lastCopyFrame = frame;
+        expectedW = screenW;
+        expectedH = screenH;
+    }
+}
