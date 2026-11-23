@@ -144,6 +144,13 @@ Delete these from the game folder:
 - the `rtbridge/` folder
 - `shaderpacks/SEUS PTGI HRR Test 2.1 GFME 1.22 RC1 + RTBridge.zip`
 
+## AI usage
+
+RTBridge was written with extensive help from an AI coding assistant (Anthropic's Claude, through Claude Code). Most of
+the mod's code, the shader pack changes, the installer and this README were produced by the AI under the author's
+direction; the author chose the features, tested every build in game and decided what was kept. Expect the bugs that
+come with that: please report anything that looks wrong.
+
 ## Credits and licenses
 
 - **SEUS PTGI HRR Test 2.1**: © Cody Darr (Sonic Ether), under the SEUS License. Not included. Get it from
