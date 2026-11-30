@@ -17,8 +17,8 @@ import static org.lwjgl.vulkan.VK10.*;
  * the header for the log.
  */
 public final class HashCache {
-    static final int PACK_BUFFER = 7, HEADER_UINTS = 16, SLOTS = 1 << 22, SAMPLE = 256;
-    static final long BYTES = HEADER_UINTS * 4L + SLOTS * 32L;
+    static final int PACK_BUFFER = 7, HEADER_UINTS = 16, SLOTS = 1 << 21, SAMPLE = 256; // entries of 16 uints (lib/HashCache.inc HC_STRIDE)
+    static final long BYTES = HEADER_UINTS * 4L + SLOTS * 64L;
     private static final long LOG_EVERY_MS = 3000;
     private static long lastHandle, lastLog, lastCopyFrame = -1, lastLogMs;
     private static boolean clearRequested;

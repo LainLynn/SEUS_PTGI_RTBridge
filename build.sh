@@ -78,7 +78,7 @@ fi
 
 if [ "${1:-}" = "install" ] || [ "${1:-}" = "pack" ]; then
   echo "== shader pack"
-  PACK_NAME="SEUS PTGI HRR Test 2.1 GFME 1.22 RC1 + Dim Ambient"
+  PACK_NAME="SEUS PTGI HRR Test 2.1 GFME 1.22 RC1 + RTBridge"
   PACK_ZIP="$INSTANCE/shaderpacks/$PACK_NAME.zip"
   (cd "$ROOT/pack/seus-gfme-dlss" && rm -f "$PACK_ZIP.new" && zip -qr -X "$PACK_ZIP.new" . && mv -f "$PACK_ZIP.new" "$PACK_ZIP")
   echo "packed $PACK_ZIP"
