@@ -181,7 +181,7 @@ final class DlssFrame {
     static volatile int lastEvaluatedAtCounter = Integer.MIN_VALUE / 2;
 
     static boolean recentlyEvaluated() {
-        return SystemTimeUniforms.COUNTER.getAsInt() - lastEvaluatedAtCounter <= 2;
+        return RayTracing.ranRecently(SystemTimeUniforms.COUNTER.getAsInt(), lastEvaluatedAtCounter);
     }
 
     private static long guideImage(List<GpuTextureView> outputs, boolean rr, int index) {

@@ -423,7 +423,18 @@ public final class RayTracing {
         RayTracing rt = active();
         if (rt == null || rt.shadowPass == null || rt.shadowPassFailed) return false;
         int frame = net.irisshaders.iris.uniforms.SystemTimeUniforms.COUNTER.getAsInt();
-        return frame - rt.shadowPass.lastRunFrame <= 2;
+        return ranRecently(frame, rt.shadowPass.lastRunFrame);
+    }
+
+    /**
+     * {@code last} (an Iris frame counter value) is this frame or one of the two before it. Iris restarts its counter
+     * at 0 on every shader pack load, so a value from before the reload lies AHEAD of the counter: that never counts
+     * (otherwise switching from the RTBridge pack to another pack kept its shadow pass reduced for as long as the
+     * previous session had run).
+     */
+    static boolean ranRecently(int frame, int last) {
+        int d = frame - last;
+        return d >= 0 && d <= 2;
     }
 
     /** colortex12, 13, 14, 15 among a pass's outputs, in that order. */
@@ -455,9 +466,9 @@ public final class RayTracing {
         // no sky (Nether, End): the pack has no sun shadows or god rays there (those passes may not even exist)
         boolean sky = skyDimension();
         if (sky && (rt.shadowPass == null || rt.godrayPass == null)) return false;
-        boolean all = (!sky || frame - rt.shadowPass.lastRunFrame <= 2) && frame - rt.giPass.lastRunFrame <= 2
-                && frame - rt.reflectionPass.lastRunFrame <= 2 && frame - rt.cachePass.lastRunFrame <= 2
-                && (!sky || frame - rt.godrayPass.lastRunFrame <= 2);
+        boolean all = (!sky || ranRecently(frame, rt.shadowPass.lastRunFrame)) && ranRecently(frame, rt.giPass.lastRunFrame)
+                && ranRecently(frame, rt.reflectionPass.lastRunFrame) && ranRecently(frame, rt.cachePass.lastRunFrame)
+                && (!sky || ranRecently(frame, rt.godrayPass.lastRunFrame));
         if (all != rt.loggedShadowSkip) {
             rt.loggedShadowSkip = all;
             RTBridge.LOGGER.info(all ? "[RTBridge] All shadow-map effects run on the RT cores: shadow pass reduced to Distant Horizons terrain"
