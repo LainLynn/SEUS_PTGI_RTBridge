@@ -136,6 +136,42 @@ Options:
 The settings are stored in `rtbridge/config.properties` in the game folder. If DLSS doesn't turn on, check the game
 log for lines starting with `[RTBridge]` and the NGX log in `rtbridge/data/`.
 
+## If it runs too slowly
+
+There is no real minimum spec yet: the mod has only been measured on two machines (an RTX 4090 and an RTX 3080 Ti).
+The costs below are GPU time per frame measured on the RTX 4090 at 5120×1440, where a whole frame takes about 12–14 ms.
+Slower cards pay more for everything, but the order should be about the same. Turn on **Log timings** on the
+RTBridge page to see your own numbers in the game log.
+
+**Leave the ray tracing options on.** When you turn off `RT_GI`, `RT_SHADOWS`, `RT_REFLECTIONS`, `RT_LIGHT_CACHE` or
+`RT_GODRAYS`, the pack falls back to SEUS's own voxel tracer and shadow map, which are as slow or slower. With all of
+them on, a frame took ~12 ms; with the original SEUS tracing it took ~17 ms.
+
+Try these first, in this order:
+
+| What | Where | Why it helps |
+|---|---|---|
+| **VRAM use**: `shadowMapResolution`, shadow distance, Distant Horizons LOD distance, Minecraft render distance | Shader Pack Settings → Ray Tracing; DH and video settings | The biggest lever on cards with 12 GB or less. When the GPU runs out of memory, everything slows down a lot: on the 3080 Ti a frame went from ~15 ms to ~60 ms. The 8192 shadow map alone takes ~1 GB, mostly unused with ray tracing on. Try 4096 (this also shortens the distance where reflections fall back to the sky). |
+| **Screen resolution** | your display / window size | DLSS, Ray Reconstruction and the post-processing all scale with the output resolution. A smaller window is cheaper. |
+| **Frame Generation** | RTBridge page | Costs ~3 ms per real frame (DLSS) or ~1.5 ms (FSR on the 3080 Ti), so fewer real frames are rendered, but a generated frame is shown between each pair of them. Below ~40 real fps it feels laggy and shows artifacts; turn it off there. |
+| **Ray Reconstruction** (`DLSS_RR`) | Shader Pack Settings | The most expensive single pass: ~3 ms on the 4090, ~5 ms on the 3080 Ti. With it off, SEUS's own denoiser runs instead and costs about the same: both gave ~74 fps in the same test. Try it, but don't expect much. |
+| **Light from torches and light-emitting blocks** (`rtTorchShadows`, `rtEmissiveShadows`) | `rtbridge/config.properties` | GI usually costs ~1–1.5 ms, but near many light sources (for example inside an amethyst geode) it went up to ~5 ms. |
+| **GI quality**: `GI_RAY_COUNT`, `GI_SECONDARY_SAMPLES`, `DIFFUSE_TRACE_LENGTH` | Shader Pack Settings → Ray Tracing | The defaults (1, 1, 120) are the cheap settings. Raising them costs a lot, so lower them again if you raised them. |
+| **Ray traced rain** (`RT_RAIN`) | Shader Pack Settings → Atmosphere | ~0.5 ms while it rains. |
+
+God rays (~0.25 ms), reflections (~0.1–0.25 ms) and the light cache (~0.5 ms) are cheap, so turning them off saves
+little.
+
+**Stutter (uneven frame times rather than low fps)** usually comes from the CPU, not the GPU:
+
+- **Distant Horizons**: new LODs are added to the ray tracing scene as they load, which can cause short hitches
+  while you travel. A shorter LOD distance helps. Hitches for the first ~30 seconds after joining a world are normal.
+- **Physics Mod**: every physics object (block breaking debris, etc.) is added to the ray tracing scene. Large bursts
+  of them can stutter.
+- Other mods can stutter too. In testing, Sound Physics Remastered with a high ray count made the game wait on the
+  sound thread 10–22 ms several times per second, and Particle Rain took ~12% of the render thread (`RT_RAIN`
+  replaces its effect).
+
 ## Uninstalling
 
 Delete these from the game folder:
