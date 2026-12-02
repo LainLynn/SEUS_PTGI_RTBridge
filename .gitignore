@@ -11,3 +11,4 @@
 # SEUS-derived shader code (SEUS License forbids redistribution): local only.
 # The public form is the delta built by patcher/build.sh, which needs the user's own SEUS download.
 /pack/
+tools/packcheck/*.class
