@@ -21,8 +21,11 @@ import java.util.concurrent.atomic.AtomicLong;
  * DH types are only touched by the mixins (DH is optional): containers are plain objects here.
  */
 public final class DhCapture {
-    /** Compact copy: per vertex 3 shorts (block position in the container) + 2 padding bytes + RGBA8 colour. */
-    static final int VERTEX_BYTES = 12;
+    /**
+     * Compact copy: per vertex 3 floats (position relative to the container corner, in blocks) + RGBA8 colour. Floats
+     * because DH's _OFFSET format places model vertices inside blocks (256ths) and below the corner (negative).
+     */
+    static final int VERTEX_BYTES = 16;
     private static final int CAPTURE_MARGIN = 512;
 
     /** One container's opaque quads. */
@@ -31,9 +34,11 @@ public final class DhCapture {
         final int quads;
         final int minX, minY, minZ;            // container corner (block coordinates)
         final int boxMinX, boxMinZ, boxMaxX, boxMaxZ; // horizontal bounds of its quads (block coordinates)
+        final long section; // DH's section position: a re-upload of the same section replaces this container
         boolean freed; // (guarded by the mesh: DH closes containers on its own threads)
 
-        Mesh(ByteBuffer vertices, int quads, int minX, int minY, int minZ, int boxMinX, int boxMinZ, int boxMaxX, int boxMaxZ) {
+        Mesh(ByteBuffer vertices, int quads, int minX, int minY, int minZ, int boxMinX, int boxMinZ, int boxMaxX, int boxMaxZ, long section) {
+            this.section = section;
             this.vertices = vertices;
             this.quads = quads;
             this.minX = minX;
@@ -46,7 +51,7 @@ public final class DhCapture {
         }
     }
 
-    private record Pending(ByteBuffer vertices, int quads, int boxMinX, int boxMinZ, int boxMaxX, int boxMaxZ) {
+    private record Pending(ByteBuffer vertices, int quads, int boxMinX, int boxMinZ, int boxMaxX, int boxMaxZ, long section) {
     }
 
     private static final ThreadLocal<Pending> pending = new ThreadLocal<>();
@@ -72,11 +77,13 @@ public final class DhCapture {
 
     /**
      * Start of an upload: the section's opaque vertex buffers (DH's format: 3 shorts position, short light, RGBA8
-     * colour, ... ; {@code stride} bytes per vertex) and its corner, before the container exists.
+     * colour, ... ; {@code stride} bytes per vertex) and its corner, before the container exists. With
+     * {@code offsets} (DH's _OFFSET format) byte 16 holds x, y, z offsets in 256ths of a block and flags; flag bit 0
+     * marks model vertices, whose positions are signed (as DH's and Iris's terrain vertex shaders decode them).
      */
-    public static void beginUpload(List<ByteBuffer> opaque, int stride, int cornerX, int cornerZ, int sectionWidth) {
+    public static void beginUpload(List<ByteBuffer> opaque, int stride, boolean offsets, long section, int cornerX, int cornerZ, int sectionWidth) {
         pending.remove();
-        if (!captureEnabled() || opaque == null || opaque.isEmpty() || stride < 12) return;
+        if (!captureEnabled() || opaque == null || opaque.isEmpty() || stride < (offsets ? 20 : 12)) return;
         try {
             try {
                 Vec3 c = Minecraft.getInstance().gameRenderer.mainCamera().position();
@@ -104,19 +111,29 @@ public final class DhCapture {
                 for (int i = 0; i < n && written < vertices; i++, written++) {
                     long v = src + (long) i * stride, o = dst + (long) written * VERTEX_BYTES;
                     // DH writes with ByteBuffer.putShort: the buffer's byte order (native for DH's direct buffers)
-                    short x = b.getShort(i * stride), y = b.getShort(i * stride + 2), z = b.getShort(i * stride + 4); // unsigned
-                    MemoryUtil.memPutShort(o, x);
-                    MemoryUtil.memPutShort(o + 2, y);
-                    MemoryUtil.memPutShort(o + 4, z);
-                    MemoryUtil.memPutShort(o + 6, (short) 0);
-                    MemoryUtil.memPutInt(o + 8, MemoryUtil.memGetInt(v + 8)); // r, g, b, a bytes
-                    bx0 = Math.min(bx0, x & 0xFFFF);
-                    bz0 = Math.min(bz0, z & 0xFFFF);
-                    bx1 = Math.max(bx1, x & 0xFFFF);
-                    bz1 = Math.max(bz1, z & 0xFFFF);
+                    float x = b.getShort(i * stride) & 0xFFFF, y = b.getShort(i * stride + 2) & 0xFFFF, z = b.getShort(i * stride + 4) & 0xFFFF;
+                    if (offsets) {
+                        int ox = b.get(i * stride + 16) & 0xFF, oy = b.get(i * stride + 17) & 0xFF, oz = b.get(i * stride + 18) & 0xFF;
+                        if ((b.get(i * stride + 19) & 1) != 0) { // model vertex: signed position
+                            if (x > 32767) x -= 65536;
+                            if (y > 32767) y -= 65536;
+                            if (z > 32767) z -= 65536;
+                        }
+                        x += ox / 256f;
+                        y += oy / 256f;
+                        z += oz / 256f;
+                    }
+                    MemoryUtil.memPutFloat(o, x);
+                    MemoryUtil.memPutFloat(o + 4, y);
+                    MemoryUtil.memPutFloat(o + 8, z);
+                    MemoryUtil.memPutInt(o + 12, MemoryUtil.memGetInt(v + 8)); // r, g, b, a bytes
+                    bx0 = Math.min(bx0, (int) Math.floor(x));
+                    bz0 = Math.min(bz0, (int) Math.floor(z));
+                    bx1 = Math.max(bx1, (int) Math.ceil(x));
+                    bz1 = Math.max(bz1, (int) Math.ceil(z));
                 }
             }
-            pending.set(new Pending(out, written / 4, bx0, bz0, bx1, bz1));
+            pending.set(new Pending(out, written / 4, bx0, bz0, bx1, bz1, section));
         } catch (Throwable t) {
             failed = true;
             RTBridge.LOGGER.error("[RTBridge] Ray tracing: Distant Horizons capture failed, its terrain stays out of the RT scene", t);
@@ -128,7 +145,7 @@ public final class DhCapture {
         Pending p = pending.get();
         pending.remove();
         if (p == null) return;
-        Mesh mesh = new Mesh(p.vertices, p.quads, minX, minY, minZ, minX + p.boxMinX, minZ + p.boxMinZ, minX + p.boxMaxX, minZ + p.boxMaxZ);
+        Mesh mesh = new Mesh(p.vertices, p.quads, minX, minY, minZ, minX + p.boxMinX, minZ + p.boxMinZ, minX + p.boxMaxX, minZ + p.boxMaxZ, p.section);
         Mesh old = meshes.put(container, mesh);
         capturedBytes.addAndGet((long) p.quads * 4 * VERTEX_BYTES);
         if (old != null) free(old);

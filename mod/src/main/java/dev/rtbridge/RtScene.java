@@ -1,6 +1,7 @@
 package dev.rtbridge;
 
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -126,6 +127,8 @@ final class RtScene {
     }
 
     private final Long2ObjectOpenHashMap<Section> sections = new Long2ObjectOpenHashMap<>();
+    /** Sections in the scene per chunk column (x, z): where the real terrain is traced, RtDh leaves DH's copy out. */
+    private final Long2IntOpenHashMap columns = new Long2IntOpenHashMap();
     private final Long2ObjectLinkedOpenHashMap<Pending> pending = new Long2ObjectLinkedOpenHashMap<>();
 
     private RayTracing.Buffer quadIndices;
@@ -532,6 +535,7 @@ final class RtScene {
         if (p != null) p.free();
         Section s = sections.remove(key);
         if (s != null) {
+            columnRemoved(s.x, s.z);
             retireSection(s);
             tlasDirty = true;
         }
@@ -542,6 +546,7 @@ final class RtScene {
         pending.clear();
         for (Section s : sections.values()) retireSection(s);
         sections.clear();
+        columns.clear();
         parkedUntil.clear();
         tlasValid = false;
         tlasDirty = true;
@@ -878,6 +883,7 @@ final class RtScene {
             for (Section s : built) {
                 Section old = sections.put(key(s.x, s.y, s.z), s);
                 if (old != null) retireSection(old);
+                else columns.addTo(columnKey(s.x, s.z), 1);
                 totalTriangles += s.triangles;
                 totalGlow += s.glowCount;
                 totalEmitters += s.emitterCount;
@@ -1304,6 +1310,20 @@ final class RtScene {
 
     static long align(long value, long alignment) {
         return (value + alignment - 1) / alignment * alignment;
+    }
+
+    /** The scene traces real (vanilla) terrain in this chunk column. */
+    boolean hasColumn(int chunkX, int chunkZ) {
+        return columns.get(columnKey(chunkX, chunkZ)) > 0;
+    }
+
+    private void columnRemoved(int x, int z) {
+        long k = columnKey(x, z);
+        if (columns.addTo(k, -1) <= 1) columns.remove(k);
+    }
+
+    private static long columnKey(int x, int z) {
+        return (long) x << 32 | (z & 0xFFFFFFFFL);
     }
 
     private static long key(int x, int y, int z) {
