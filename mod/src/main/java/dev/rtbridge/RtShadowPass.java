@@ -164,6 +164,13 @@ final class RtShadowPass {
                     vec2 fenc = surface.gb * 4.0 - 2.0;
                     float f = dot(fenc, fenc);
                     geoNormal = normalize(mat3(pc.viewInverse) * vec3(fenc * sqrt(max(1.0 - f / 4.0, 0.0)), 1.0 - f / 2.0));
+                    // Block faces are axis-aligned: snap. The view-space encoding rounds the normal by ~1e-4, an
+                    // error that changes as the camera turns; with the sun in a face's plane that alone flipped the
+                    // facing test (and a leaf's side to start from) every frame: whole faces flickered lit/black.
+                    vec3 an = abs(geoNormal);
+                    if (max(an.x, max(an.y, an.z)) > 0.999)
+                        geoNormal = an.x > an.y && an.x > an.z ? vec3(sign(geoNormal.x), 0.0, 0.0)
+                                : an.y > an.z ? vec3(0.0, sign(geoNormal.y), 0.0) : vec3(0.0, 0.0, sign(geoNormal.z));
                     if (!twoSided && dot(geoNormal, L) < 0.0) {
                         OUTPUT(vec4(0.0, float((pc.region.w & 16) != 0), 0.0, 0.0));
                         if ((pc.region.w & 4) != 0) imageStore(debugImage, p, vec4(0.0, 0.0, 0.0, 1.0));
