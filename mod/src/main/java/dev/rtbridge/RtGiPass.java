@@ -227,6 +227,19 @@ final class RtGiPass {
                 return omega / 6.2831853 * above;
             }
 
+            // A lightning bolt segment (Lightning, held record kind 2): a line light a -> b (TLAS space; b in 8..10), colour in
+            // 4..6, strength per block in 7. Irradiance from a line: strength x the angle it spans (2 atan(L / 2d)) / d,
+            // with the cosine at its nearest point (a little past the horizon: a long segment is not all at that point).
+            float boltWeight(HeldData hd, uint b, vec3 o, vec3 n) {
+                vec3 a = uintBitsToFloat(uvec3(hd.data[b], hd.data[b + 1u], hd.data[b + 2u]));
+                vec3 ab = uintBitsToFloat(uvec3(hd.data[b + 8u], hd.data[b + 9u], hd.data[b + 10u])) - a;
+                float len2 = max(dot(ab, ab), 1e-6);
+                vec3 d = a + ab * clamp(dot(o - a, ab) / len2, 0.0, 1.0) - o;
+                float dist = max(length(d), 0.5);
+                float cosT = clamp((dot(n, d) / dist + 0.1) / 1.1, 0.0, 1.0);
+                return uintBitsToFloat(hd.data[b + 7u]) * 2.0 * atan(sqrt(len2) / (2.0 * dist)) / dist * cosT;
+            }
+
             // How much of a light box (TLAS-space centre, index in its section) the direct light handles for this
             // origin (0: none, the GI rays hitting it carry all of it).
             float torchFade(vec3 origin, vec3 centre, int index) {
@@ -354,10 +367,12 @@ final class RtGiPass {
                     vec3 centre = uintBitsToFloat(uvec3(hd.data[b], hd.data[b + 1u], hd.data[b + 2u]));
                     vec3 d = centre - o;
                     float dist2 = dot(d, d);
-                    if (dist2 > HELD_RANGE * HELD_RANGE) continue;
-                    float w = torchWeight(d, dist2, n) * ((hd.data[b + 3u] & 0xFFu) == 1u ? pc.emitterScale : pc.torchScale) * pc.heldScale
+                    bool bolt = (hd.data[b + 3u] & 0xFFu) == 2u; // a lightning bolt segment: its own range and strength
+                    if (!bolt && dist2 > HELD_RANGE * HELD_RANGE) continue;
+                    float w = bolt ? boltWeight(hd, b, o, n)
+                            : torchWeight(d, dist2, n) * ((hd.data[b + 3u] & 0xFFu) == 1u ? pc.emitterScale : pc.torchScale) * pc.heldScale
                             * rangeFade(dist2, HELD_RANGE);
-                    if (hd.data[b + 4u] == 10u || hd.data[b + 4u] == 11u) w *= pc.lavaScale; // a lava bucket
+                    if (!bolt && (hd.data[b + 4u] == 10u || hd.data[b + 4u] == 11u)) w *= pc.lavaScale; // a lava bucket
                     if (w <= 0.0) continue;
                     wSum += w;
                     rng = hash(rng + 0x9e3779b9u);
@@ -464,6 +479,12 @@ final class RtGiPass {
                     HeldData hd = HeldData(selData);
                     uint b = selIndex * 16u;
                     uint kind = hd.data[b + 3u] & 0xFFu;
+                    if (kind == 2u) { // a lightning bolt segment: towards a point along it, nothing to pass
+                        vec3 e = uintBitsToFloat(uvec3(hd.data[b + 8u], hd.data[b + 9u], hd.data[b + 10u]));
+                        colour = uintBitsToFloat(uvec3(hd.data[b + 4u], hd.data[b + 5u], hd.data[b + 6u]));
+                        target = mix(selCentre, e, r3.x);
+                        tEnd = length(target - o) - 0.05;
+                    } else {
                     colour = kind == 1u
                             ? emitterColourOf((hd.data[b + 3u] >> 8) & 0xFFu, unpackTexcoord(hd.data[b + 5u]), unpackTexcoord(hd.data[b + 6u]), vec3(1.0))
                             : glowColor(int(hd.data[b + 4u]), unpackTexcoord(hd.data[b + 7u]), vec3(1.0));
@@ -471,6 +492,7 @@ final class RtGiPass {
                     tEnd = length(target - o) - 0.05;
                     passLo = uintBitsToFloat(uvec3(hd.data[b + 8u], hd.data[b + 9u], hd.data[b + 10u]));
                     passHi = uintBitsToFloat(uvec3(hd.data[b + 11u], hd.data[b + 12u], hd.data[b + 13u]));
+                    }
                 } else if (selKind == 1) {
                     EmitterData m = EmitterData(selData);
                     uint base = selIndex * 6u;
@@ -586,6 +608,7 @@ final class RtGiPass {
                     if (!held || index >= min(pc.heldCount, 16u)) return 0.0;
                     HeldData hd = HeldData(pc.heldLights);
                     uint b = index * 16u;
+                    if ((hd.data[b + 3u] & 0xFFu) == 2u) return max(boltWeight(hd, b, o, n), 0.0);
                     vec3 d = uintBitsToFloat(uvec3(hd.data[b], hd.data[b + 1u], hd.data[b + 2u])) - o;
                     float dist2 = dot(d, d);
                     if (dist2 > HELD_RANGE * HELD_RANGE) return 0.0;
@@ -1272,7 +1295,9 @@ final class RtGiPass {
             // (reflections: the direct light at their hits)
             boolean torches = DlssConfig.instance().rtTorchShadows;
             boolean emitters = DlssConfig.instance().rtEmissiveShadows;
-            boolean held = (mode == MODE_GI || mode == MODE_REFLECTIONS) && DlssConfig.instance().rtHeldLight > 0f;
+            // (held lights and lightning bolts share the records: a bolt's segments first)
+            boolean heldOn = DlssConfig.instance().rtHeldLight > 0f;
+            boolean held = (mode == MODE_GI || mode == MODE_REFLECTIONS) && (heldOn || DlssConfig.instance().rtLightning > 0f && Lightning.active());
             pc.putInt(176, traceW).putInt(180, traceH).putInt(184, frame)
                     .putInt(188, (glStyle ? 2 : 0) | (mode << 2) | (torches ? 16 : 0) | (emitters ? 32 : 0) | (held ? 64 : 0)
                     | (RayTracing.skyDimension() ? 0 : 128) | (mode == MODE_GI && normalAtlasView != 0 ? 256 : 0)
@@ -1294,7 +1319,10 @@ final class RtGiPass {
             int heldCount = 0;
             if (held) {
                 RayTracing.Buffer heldBuffer = rt.pooledBuffer((long) HeldLights.MAX * HeldLights.RECORD_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
-                heldCount = HeldLights.collect(heldBuffer.mapped(), scene.originX(), scene.originY(), scene.originZ());
+                heldCount = Lightning.collect(heldBuffer.mapped(), scene.originX(), scene.originY(), scene.originZ(),
+                        Minecraft.getInstance().gameRenderer.mainCamera().position());
+                if (heldOn) heldCount += HeldLights.collect(heldBuffer.mapped() + (long) heldCount * HeldLights.RECORD_BYTES,
+                        scene.originX(), scene.originY(), scene.originZ(), HeldLights.MAX - heldCount);
                 rt.flush(heldBuffer);
                 heldAddress = heldBuffer.address();
                 rt.recycle(heldBuffer);

@@ -78,6 +78,11 @@ final class DlssConfig {
             # (times this; also follows the pack's HELD_LIGHT). 0 = the pack's own held light (unshadowed, at the camera).
             rtHeldLight=1.0
 
+            # Lightning: RTBridge draws the bolt itself (thin, branching like real lightning; the shader pack shows it
+            # glowing) and lights the world from it, ray traced with shadows, times this. 0 = no light from the bolt
+            # (it is still drawn). Applies live.
+            rtLightning=1.0
+
             # Experimental light reuse (ReSTIR DI) for the direct light from torches, light-emitting blocks and held
             # lights: each pixel's pick competes with the one it kept from last frame (shadow rays decide). Less noise
             # per frame, but the frames are correlated, so after the denoiser's temporal blending it is no cleaner
@@ -166,6 +171,7 @@ final class DlssConfig {
     float rtEmissiveBounce = 0.25f;
     float rtLavaLight = 3.0f;
     float rtHeldLight = 1.0f;
+    float rtLightning = 1.0f;
     boolean rtLightReuse = false;
     boolean rtHashCache = true;
     int rtGiDebug;
@@ -213,6 +219,7 @@ final class DlssConfig {
         text = setLine(text, "rtEmissiveBounce", Float.toString(rtEmissiveBounce));
         text = setLine(text, "rtLavaLight", Float.toString(rtLavaLight));
         text = setLine(text, "rtHeldLight", Float.toString(rtHeldLight));
+        text = setLine(text, "rtLightning", Float.toString(rtLightning));
         text = setLine(text, "rtLightReuse", Boolean.toString(rtLightReuse));
         text = setLine(text, "rtHashCache", Boolean.toString(rtHashCache));
         text = setLine(text, "rtDistantHorizons", Boolean.toString(rtDistantHorizons));
@@ -324,6 +331,7 @@ final class DlssConfig {
             } catch (NumberFormatException e) {
                 rtHeldLight = 1.0f;
             }
+            rtLightning = floatIn(p, "rtLightning", 1.0f, 0f, 20f);
             rtDistantHorizons = bool(p, "rtDistantHorizons", true);
             rtLightReuse = bool(p, "rtLightReuse", false);
             rtHashCache = bool(p, "rtHashCache", true);

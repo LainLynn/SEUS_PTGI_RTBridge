@@ -13,7 +13,9 @@
     "VulkanGpuSurfaceMixin",
     "VulkanQueueSubmissionMixin",
     "GuiRendererMixin",
-    "VulkanInstanceMixin"
+    "VulkanInstanceMixin",
+    "LightningBoltRendererMixin",
+    "RenderPipelinesMixin"
   ],
   "injectors": {
     "defaultRequire": 1

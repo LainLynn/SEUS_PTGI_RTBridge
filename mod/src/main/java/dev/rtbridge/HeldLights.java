@@ -71,8 +71,8 @@ public final class HeldLights {
         return System.nanoTime() - lastUsedNanos < 250_000_000L;
     }
 
-    /** This frame's held lights into {@code dst} (room for {@link #MAX}), TLAS space; returns how many. */
-    static int collect(long dst, int originX, int originY, int originZ) {
+    /** This frame's held lights into {@code dst} (room for {@code max} records), TLAS space; returns how many. */
+    static int collect(long dst, int originX, int originY, int originZ, int max) {
         lastUsedNanos = System.nanoTime();
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null) return 0;
@@ -121,9 +121,9 @@ public final class HeldLights {
         physicsLights(lights, cp);
         statFrames++;
         statPhysics += lights.size() - before;
-        statTotal += Math.min(lights.size(), MAX);
-        if (lights.size() > MAX) lights.sort((a, b) -> Double.compare(a.dist2, b.dist2));
-        int n = Math.min(lights.size(), MAX);
+        statTotal += Math.min(lights.size(), max);
+        if (lights.size() > max) lights.sort((a, b) -> Double.compare(a.dist2, b.dist2));
+        int n = Math.min(lights.size(), max);
         for (int i = 0; i < n; i++) {
             Light light = lights.get(i);
             long r = dst + (long) i * RECORD_BYTES;
