@@ -26,6 +26,10 @@ abstract class StandardMacrosMixin {
         if (dev.rtbridge.HashCache.enabledForPack()) defines.add(new StringPair("RTBRIDGE_HASH_CACHE", "1"));
         // rtbridgeHandReprojection is registered (MatrixUniformsMixin): the hand's motion vectors (HandMotion)
         defines.add(new StringPair("RTBRIDGE_HAND_MOTION", "1"));
+        // RTBridge draws lightning (thin branching bolts, lightning program: emitted light) and registers rtbridgeLightning
+        defines.add(new StringPair("RTBRIDGE_LIGHTNING", "1"));
+        // rtbridgeWind / rtbridgeWindDrift are registered: the shared wind (dev.rtbridge.Wind: clouds, rain)
+        defines.add(new StringPair("RTBRIDGE_WIND", "1"));
         float firefly = dev.rtbridge.RTBridge.fireflyClamp();
         if (RayTracing.enabledForPack() && firefly > 0f)
             defines.add(new StringPair("RTBRIDGE_FIREFLY_CLAMP", String.format(java.util.Locale.ROOT, "%.3f", firefly)));

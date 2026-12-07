@@ -80,8 +80,9 @@ final class RtRainPass {
                 bestSide = 0.0;
                 bool snow = rp.flags.y != 0;
                 vec2 s = rp.wind.xy;
-                // Sheared space: a drop keeps its q = xz + s * y while it falls, so its column is vertical there
-                float oyAbs = o.y + float(rp.origin.y);
+                // Sheared space: a drop keeps its q = xz + s * y while it falls, so its column is vertical there (y from
+                // 64: when the wind changes the slant, the columns shift by the change x this height)
+                float oyAbs = o.y + float(rp.origin.y) - 64.0;
                 vec2 oq = o.xz + s * oyAbs, dq = dir.xz + s * dir.y;
                 float len2 = dot(dq, dq);
                 if (len2 <= 1e-6 || tEnd <= tStart) return vec2(0.0);
@@ -198,6 +199,9 @@ final class RtRainPass {
      * This frame's rain parameters (RainParams layout) at {@code offset}; false (nothing written) when there is no
      * rain or snow to draw: RT_RAIN off, no rain, a dimension without sky, a biome without precipitation.
      */
+    private static double slantX, slantZ;
+    private static long lastSlantNanos;
+
     static boolean writeParams(ByteBuffer bb, int offset, RtScene scene, Matrix4f projection, int renderH) {
         Minecraft mc = Minecraft.getInstance();
         ClientLevel level = mc.level;
@@ -218,7 +222,16 @@ final class RtRainPass {
         // (per-flake phases are added in the shader; both wrap at 2 pi, where sin / cos repeat)
         float sway = (float) ((seconds * 1.3) % (2 * Math.PI));
         float sway2 = (float) ((seconds * 1.3 * 0.83) % (2 * Math.PI));
-        float windX = snow ? 0.3f : 0.12f, windZ = snow ? 0.12f : 0.07f;
+        // the shared wind (Wind, the pack's WIND_* options): horizontal blocks per block of fall, eased over a few
+        // seconds (a change of the slant shifts the drop columns sideways in proportion to their height)
+        double[] w = Wind.combined(packBool("WIND_WEATHER"), packFloat("WIND_STORM", 2.5f));
+        double slant = packFloat("WIND_STRENGTH", 1f) * (snow ? 0.32 : 0.14);
+        long nowNanos = System.nanoTime();
+        double ease = lastSlantNanos == 0L ? 1.0 : 1.0 - Math.exp(-Math.min((nowNanos - lastSlantNanos) / 1e9, 1.0) / 4.0);
+        lastSlantNanos = nowNanos;
+        slantX += (w[0] * slant - slantX) * ease;
+        slantZ += (w[1] * slant - slantZ) * ease;
+        float windX = (float) slantX, windZ = (float) slantZ;
         bb.putFloat(offset, (float) (cam.x - scene.originX())).putFloat(offset + 4, (float) (cam.y - scene.originY()))
                 .putFloat(offset + 8, (float) (cam.z - scene.originZ())).putFloat(offset + 12, MAX_DISTANCE);
         bb.putInt(offset + 16, scene.originX()).putInt(offset + 20, scene.originY()).putInt(offset + 24, scene.originZ())
