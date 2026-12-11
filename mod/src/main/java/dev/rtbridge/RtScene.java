@@ -70,6 +70,7 @@ final class RtScene {
         RayTracing.Buffer glowStorage, glowRecords;
         int glowCount;
         int emitterCount; // light-emitting block records after the occupancy bits
+        float[] lights; // light sources for the sky glow (SkyGlow), null without
         // opacity micromap of the alpha quads (RtOpacity; 0 / null without)
         long micromap;
         RayTracing.Buffer micromapStorage;
@@ -100,6 +101,7 @@ final class RtScene {
         final int glowCount;
         ByteBuffer emitters; // RtEmitters records, null without
         int emitterCount;
+        float[] lights; // SkyGlow.collect
         long contentHash;
         long[] partHashes;
 
@@ -435,6 +437,7 @@ final class RtScene {
         next.partHashes = parts;
         next.emitters = emitterRecords;
         next.emitterCount = emitterRecords != null ? emitterRecords.capacity() / RtEmitters.RECORD_BYTES : 0;
+        next.lights = SkyGlow.collect(glowBoxes, glowCount, emitterRecords);
         pending.put(key, next);
         decodedSinceLog++;
         if (!loggedFirstSection) {
@@ -534,6 +537,7 @@ final class RtScene {
         Pending p = pending.remove(key);
         if (p != null) p.free();
         Section s = sections.remove(key);
+        SkyGlow.remove(key);
         if (s != null) {
             columnRemoved(s.x, s.z);
             retireSection(s);
@@ -546,6 +550,7 @@ final class RtScene {
         pending.clear();
         for (Section s : sections.values()) retireSection(s);
         sections.clear();
+        SkyGlow.clear();
         columns.clear();
         parkedUntil.clear();
         tlasValid = false;
@@ -866,6 +871,7 @@ final class RtScene {
                     rangePointers.put(builds, ranges.get(3 * i + 2).address());
                     builds++;
                 }
+                s.lights = p.lights;
                 p.free();
                 built[i] = s;
             }
@@ -882,6 +888,7 @@ final class RtScene {
 
             for (Section s : built) {
                 Section old = sections.put(key(s.x, s.y, s.z), s);
+                SkyGlow.put(key(s.x, s.y, s.z), s.x, s.y, s.z, s.lights); // its lights under the open sky
                 if (old != null) retireSection(old);
                 else columns.addTo(columnKey(s.x, s.z), 1);
                 totalTriangles += s.triangles;

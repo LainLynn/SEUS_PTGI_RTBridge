@@ -45,8 +45,12 @@ final class RtGiPass {
     static final int[] REFLECTION_PASS_OUTPUTS = {7, 12, 13, 14, 15};
     /** Patched deferred1 (GI shading + RT_LIGHT_CACHE requests) writes colortex7, 1, 12, 13, 14, 15. */
     static final int[] CACHE_PASS_OUTPUTS = {7, 1, 12, 13, 14, 15};
-    static final int MODE_GI = 0, MODE_REFLECTIONS = 1, MODE_LIGHT_CACHE = 2;
-    private static final String[] MODE_NAMES = {"GI", "reflections", "light cache"};
+    static final int MODE_GI = 0, MODE_REFLECTIONS = 1, MODE_LIGHT_CACHE = 2, MODE_LIT_HAZE = 3;
+    private static final String[] MODE_NAMES = {"GI", "reflections", "light cache", "lit haze"};
+    /** Lit haze: how far along the view ray the lights' scattered light is gathered (blocks). */
+    private static final float LIT_HAZE_DISTANCE = 64f;
+    /** Lit haze: Henyey-Greenstein asymmetry of snow flakes / rain drops (forward scattering: halos towards lights). */
+    private static final float LIT_HAZE_G = 0.5f;
     private static final int PUSH_SIZE = 256;
     /** Longest GI ray (the pack's voxel walk is 120 steps) / reflection ray. */
     private static final float MAX_DISTANCE = 128f, MAX_REFLECTION_DISTANCE = 256f;
@@ -107,6 +111,12 @@ final class RtGiPass {
             // per held light 16 uints: position (floats), kind | material << 8, block id, texture min, max, middle,
             // holder box min, max (floats), 2 unused
             layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer HeldData { uint data[]; };
+            // rtGiDebug 512: the screen centre's direct light, read back and logged by the mod
+            layout(buffer_reference, std430, buffer_reference_align = 4) buffer ProbeData { uint data[]; };
+            uvec2 gProbe = uvec2(0u);
+            void probeF(uint i, float v) { if (gProbe != uvec2(0u)) ProbeData(gProbe).data[i] = floatBitsToUint(v); }
+            void probeU(uint i, uint v) { if (gProbe != uvec2(0u)) ProbeData(gProbe).data[i] = v; }
+            void probeV(uint i, vec3 v) { probeF(i, v.x); probeF(i + 1u, v.y); probeF(i + 2u, v.z); }
 
             // Does this light cache cell (TLAS-space block) touch any face? Only those cells are ever looked up.
             bool nearSurface(ivec3 b) {
@@ -196,6 +206,7 @@ final class RtGiPass {
             // main part and rtTorchBounce turns the glow the light cache rays pick up down to match.
             const float TORCH_RANGE = 24.0;          // blocks, within the 3x3x3 sections around the surface
             const float HELD_RANGE = 32.0;           // held lights: nothing takes over past it
+            const uint HELD_MAX = 64u;               // held light records (HeldLights.MAX)
 
             // Smooth end of a light's range ((1 - (d / range)^4)^2): no hard edge where the direct light stops. The
             // part faded out goes back to the GI rays hitting the light (torchFade / the emitter hits), so the sum
@@ -217,10 +228,14 @@ final class RtGiPass {
                 return slot >= 0;
             }
 
+            // Lit haze (mode 3): the lights are weighed for a point in the air, which sees them from all sides (no
+            // surface, no horizon: torchWeight / faceWeight / boltWeight ignore n)
+            bool gInAir = false;
+
             // A light box's unshadowed share of a surface point's GI (glow colour aside).
             float torchWeight(vec3 d, float dist2, vec3 n) {
                 float dist = sqrt(dist2);
-                float above = clamp(0.5 + dot(n, d), 0.0, 1.0); // the box straddles the horizon within ~1 block
+                float above = gInAir ? 1.0 : clamp(0.5 + dot(n, d), 0.0, 1.0); // the box straddles the horizon within ~1 block
                 if (above <= 0.0) return 0.0;
                 float projected = (abs(d.x) + abs(d.y) + abs(d.z)) / max(dist, 1e-3); // unit cube: three faces
                 float omega = min(projected / max(dist2, 0.25), 6.2831853);
@@ -236,7 +251,7 @@ final class RtGiPass {
                 float len2 = max(dot(ab, ab), 1e-6);
                 vec3 d = a + ab * clamp(dot(o - a, ab) / len2, 0.0, 1.0) - o;
                 float dist = max(length(d), 0.5);
-                float cosT = clamp((dot(n, d) / dist + 0.1) / 1.1, 0.0, 1.0);
+                float cosT = gInAir ? 1.0 : clamp((dot(n, d) / dist + 0.1) / 1.1, 0.0, 1.0);
                 return uintBitsToFloat(hd.data[b + 7u]) * 2.0 * atan(sqrt(len2) / (2.0 * dist)) / dist * cosT;
             }
 
@@ -294,14 +309,14 @@ final class RtGiPass {
                 // the face the point lies on: just in front of it, within it, and facing the same way (without the last
                 // test, a wall / floor flush with the block's edge lost the face's light in a 0.25 block band next to it)
                 vec3 inside = max(step(lo - 0.01, o) * step(o, hi + 0.01), an);
-                if (h < 0.25 && inside.x * inside.y * inside.z > 0.5 && abs(dot(n, an)) > 0.7) return 0.0;
+                if (!gInAir && h < 0.25 && inside.x * inside.y * inside.z > 0.5 && abs(dot(n, an)) > 0.7) return 0.0;
                 vec3 across = mix(hi - lo, vec3(1.0), an);
                 float area = max(across.x * across.y * across.z, 1e-3);
                 vec3 d = c - o;
                 float dist2 = max(dot(d, d), 1e-4);
                 float x = area * (h * inversesqrt(dist2)) / (3.14159265 * dist2);
                 float share = 1.0 - inversesqrt(1.0 + x);
-                return share * clamp(0.5 + dot(n, d) * inversesqrt(area), 0.0, 1.0);
+                return share * (gInAir ? 1.0 : clamp(0.5 + dot(n, d) * inversesqrt(area), 0.0, 1.0));
             }
 
             // POM self-shadowing (the pack's ParallaxSunShadow, gbuffers_terrain) towards the direct light's sample:
@@ -360,7 +375,7 @@ final class RtGiPass {
                 selKind = 0;
                 int budget = EMITTER_BUDGET;
                 // held light sources (HeldLights): like a light box / block of their kind at the hand
-                uint heldCount = held ? min(pc.heldCount, 16u) : 0u;
+                uint heldCount = held ? min(pc.heldCount, HELD_MAX) : 0u;
                 for (uint i = 0u; i < heldCount; i++) {
                     HeldData hd = HeldData(pc.heldLights);
                     uint b = i * 16u;
@@ -447,6 +462,12 @@ final class RtGiPass {
                 }
             }
 
+            // rtGiDebug 512: why a pixel's direct light is what it is (0 no light picked, 1 lit, 2 shadow ray blocked;
+            // gDbgHit: where along the shadow ray the blocker was, 0 at the surface .. 1 at the light)
+            int gDbgState = 0;
+            float gDbgHit = 0.0;
+            int gDbgKind = 0; // the blocker: 0 opaque terrain, 1 alpha-tested terrain, 2 entity, 3 Distant Horizons
+
             // A light's colour x what of it reaches o (one shadow ray to a random point on it: blockers, stained glass,
             // POM self-shadowing), without its weight. blocked: nothing of it arrives.
             vec3 shadeLight(int selKind, ivec3 selSection, uint selIndex, vec3 o, vec3 n, uint rng, uint entityMask, vec3 pom, int pomCode,
@@ -531,12 +552,15 @@ final class RtGiPass {
                 }
                 vec3 toLight = target - o;
                 vec3 L = toLight / max(length(toLight), 1e-4);
+                probeU(16u, uint(selKind)); probeV(17u, vec3(selSection)); probeU(20u, selIndex); probeV(21u, selCentre);
+                probeV(24u, target); probeF(27u, tEnd); probeV(28u, o); probeV(31u, n); probeU(34u, 0u);
                 // parallax-mapped surface: its own raised areas towards the light
                 float pomLit = pomCode >= 2 ? pomShadow(pom.xy, pom.z, pomCode, L, n) : 1.0;
                 if (pomLit <= 0.0) return vec3(0.0);
                 colour *= pomLit;
                 if (tEnd <= 1e-3) { blocked = false; return colour; } // inside the light's own block
                 vec3 through = vec3(1.0);
+                bool dbgAlpha = false;
                 rayQueryEXT sq;
                 rayQueryInitializeEXT(sq, tlas, gl_RayFlagsTerminateOnFirstHitEXT, MASK_TRIANGLES | entityMask, o, 0.0, L, tEnd);
                 while (rayQueryProceedEXT(sq)) {
@@ -546,11 +570,33 @@ final class RtGiPass {
                     vec3 tint;
                     int kind = candidateKind(rayQueryGetIntersectionInstanceCustomIndexEXT(sq, false), rayQueryGetIntersectionGeometryIndexEXT(sq, false),
                             rayQueryGetIntersectionPrimitiveIndexEXT(sq, false), rayQueryGetIntersectionBarycentricsEXT(sq, false), RAY_GI, tint);
-                    if (kind == CANDIDATE_HIT) rayQueryConfirmIntersectionEXT(sq);
+                    if (kind == CANDIDATE_HIT) { rayQueryConfirmIntersectionEXT(sq); dbgAlpha = true; }
                     else if (kind == CANDIDATE_TINT) through *= tint;
                 }
-                if (rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT) return vec3(0.0);
+                if (rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                    gDbgState = 2;
+                    gDbgHit = rayQueryGetIntersectionTEXT(sq, true) / max(tEnd, 1e-4);
+                    {
+                        SectionEntry be = sectionEntry(rayQueryGetIntersectionInstanceCustomIndexEXT(sq, true));
+                        uint bm = quadMaterial(QuadData(be.quads), quadBase(be, rayQueryGetIntersectionGeometryIndexEXT(sq, true),
+                                rayQueryGetIntersectionPrimitiveIndexEXT(sq, true)));
+                        gDbgKind = bm == 253u ? 3 : bm == MATERIAL_ENTITY ? 2 : dbgAlpha ? 1 : 0;
+                        probeU(34u, 1u); probeF(35u, rayQueryGetIntersectionTEXT(sq, true));
+                        probeU(36u, rayQueryGetIntersectionInstanceCustomIndexEXT(sq, true)); probeU(37u, bm);
+                        probeU(38u, uint(rayQueryGetIntersectionGeometryIndexEXT(sq, true)));
+                        probeU(39u, uint(rayQueryGetIntersectionPrimitiveIndexEXT(sq, true)));
+                        probeU(40u, dbgAlpha ? 1u : 0u);
+            #ifdef POSITION_FETCH
+                        vec3 v3[3];
+                        rayQueryGetIntersectionTriangleVertexPositionsEXT(sq, true, v3);
+                        mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(sq, true);
+                        probeV(41u, o2w * vec4(v3[0], 1.0)); probeV(44u, o2w * vec4(v3[1], 1.0)); probeV(47u, o2w * vec4(v3[2], 1.0));
+            #endif
+                    }
+                    return vec3(0.0);
+                }
                 blocked = false;
+                gDbgState = 1;
                 return colour * through;
             }
 
@@ -563,6 +609,7 @@ final class RtGiPass {
                 uint index;
                 float wSum, target;
                 pickLight(o, n, rng, torches, emitters, held, kind, section, index, wSum, target);
+                gDbgState = 0;
                 if (wSum <= 0.0 || target <= 0.0) return vec3(0.0);
                 bool blocked;
                 return shadeLight(kind, section, index, o, n, rng, entityMask, pom, pomCode, blocked) * wSum;
@@ -585,6 +632,9 @@ final class RtGiPass {
                 ivec4 originShift;  // last frame's TLAS origin - this frame's (blocks; multiples of 16); w: M cap
                 uvec4 buffers;      // reservoirs: last frame's (xy), this frame's (zw); zw = 0: no reuse
                 ivec4 cfg;          // x: last frame's reservoirs usable, y: neighbours looked at, z: their radius (pixels)
+                uvec4 dbgProbe;     // xy: rtGiDebug 512's probe buffer (screen centre), 0 = off
+                uvec4 hazeGrid;     // lit haze: xy = the light grid, z = stage (0 grid update, 1 per pixel)
+                ivec4 hazeOrigin;   // lit haze: the TLAS origin (absolute block)
             } ru;
             struct Reservoir { ivec3 section; uint info; vec3 surface; float W; uint normal; float M; uint pad0; uint pad1; };
             layout(buffer_reference, std430, buffer_reference_align = 16) buffer Reservoirs { Reservoir r[]; };
@@ -605,7 +655,7 @@ final class RtGiPass {
             // light is gone or out of reach (outside the 3x3x3 sections, past its range, its kind switched off).
             float lightTarget(int kind, ivec3 section, uint index, vec3 o, vec3 n, bool torches, bool emitters, bool held) {
                 if (kind == 2) {
-                    if (!held || index >= min(pc.heldCount, 16u)) return 0.0;
+                    if (!held || index >= min(pc.heldCount, HELD_MAX)) return 0.0;
                     HeldData hd = HeldData(pc.heldLights);
                     uint b = index * 16u;
                     if ((hd.data[b + 3u] & 0xFFu) == 2u) return max(boltWeight(hd, b, o, n), 0.0);
@@ -740,10 +790,222 @@ final class RtGiPass {
                 return blocked ? vec3(0.0) : c * pSel * W;
             }
             """, """
+            // ---- Lit haze (mode 3: the snow & rain fog lit by the lights around) -------------------------------------
+            // The light the falling snow / rain scatters towards the camera from the lights around: a glowing bubble
+            // around a lantern, halos, a lit veil over a village, shafts where walls cast shadows. Two stages (ru.hazeGrid.z):
+            // 0: a light grid, one cell per block, 128 x 64 x 128 around the camera (wrapping: cell = block & size - 1, the
+            //    key tells which block a cell holds now). A quarter of the cells a frame take one sample of the light
+            //    reaching a random point in them (directLight in the air: a light picked by its unshadowed share, one
+            //    shadow ray), averaged over the last ~16 samples. World-anchored: moving the camera disturbs nothing.
+            //    Light boxes and light-emitting blocks only.
+            // 1: per pixel, the view ray through the grid (0.75 block steps, jittered start), plus the held lights
+            //    (which move with their holder: no grid lag) exactly, from 8 fixed equi-angular samples each, unshadowed.
+            //   radiance = integral of rho(t) T(t) x (light reaching t) / 2 dt   (x sigma: composite5)
+            // rho(t) = 1 - exp(-t / start) (the pack's PrecipFogPath density), T(t) = exp(-sigma x path(t)); the light in
+            // light box glow units (solid angle / 2pi: / 2 makes it / 4pi, isotropic scattering; held lights: x 4pi HG).
+            // Written to the render quadrant's right neighbour in colortex12 (rgb, w = 6 + .99 sqrt(ray length / 64));
+            // composite5 smooths it a little, multiplies it by the fog's extinction and adds it.
+            // pc.light: x = the fog's extinction (without the pack's sky exposure), y = PRECIP_FOG_START, z = phase g.
+            layout(buffer_reference, std430, buffer_reference_align = 16) buffer HazeGrid { uvec4 cell[]; };
+            const ivec3 HAZE_SIZE = ivec3(128, 64, 128), HAZE_HALF = ivec3(64, 32, 64);
+
+            uint hazeKey(ivec3 b) { // b: absolute block
+                ivec3 w = (b >> ivec3(7, 6, 7)) & 31;
+                return 0x8000u | uint(w.x) | (uint(w.y) << 5) | (uint(w.z) << 10);
+            }
+
+            uint hazeIndex(ivec3 b) {
+                ivec3 c = b & (HAZE_SIZE - 1);
+                return uint((c.z * HAZE_SIZE.y + c.y) * HAZE_SIZE.x + c.x);
+            }
+
+            void hazeUpdate(ivec2 p, bool torches, bool emitters) {
+                ivec3 c = ivec3(p.x, p.y & 63, p.y >> 6);
+                ivec3 org = ru.hazeOrigin.xyz;
+                ivec3 lo = ivec3(floor(pc.cameraOffset.xyz)) + org - HAZE_HALF;
+                ivec3 b = lo + ((c - lo) & (HAZE_SIZE - 1)); // the block this cell stands for now
+                HazeGrid grid = HazeGrid(ru.hazeGrid.xy);
+                uint idx = uint((c.z * HAZE_SIZE.y + c.y) * HAZE_SIZE.x + c.x);
+                uvec4 v = grid.cell[idx];
+                uint key = hazeKey(b);
+                bool stale = v.z != key;
+                if (stale) v = uvec4(0u, 0u, key, 0u);
+                uint frame = uint(pc.region.z);
+                if (((uint(c.x) + uint(c.y) * 3u + uint(c.z) * 7u + frame) & 3u) != 0u) {
+                    if (stale) grid.cell[idx] = v;
+                    return;
+                }
+                uint seed = hash(idx * 747796405u + frame * 2891336453u);
+                vec3 r3 = vec3(float(hash(seed + 1u) >> 8), float(hash(seed + 2u) >> 8), float(hash(seed + 3u) >> 8)) / 16777216.0;
+                gInAir = true;
+                vec3 s = directLight(vec3(b - org) + r3, vec3(0.0, 1.0, 0.0), hash(seed + 4u), 0u, torches, emitters, false, vec3(0.0), 0);
+                gInAir = false;
+                if (any(isnan(s)) || any(isinf(s))) s = vec3(0.0);
+                vec2 bn = unpackHalf2x16(v.y);
+                vec3 L = vec3(unpackHalf2x16(v.x), bn.x);
+                float n = min(bn.y + 1.0, 16.0);
+                L = mix(L, min(s, vec3(6e4)), 1.0 / n);
+                grid.cell[idx] = uvec4(packHalf2x16(L.rg), packHalf2x16(vec2(L.b, n)), key, 0u);
+            }
+
+            vec3 hazeMarch(vec3 o, vec3 dir, float tEnd, uint seed, bool held) {
+                const float T0 = 0.2, STEP = 0.75;
+                if (tEnd <= T0) return vec3(0.0);
+                float sigma = pc.light.x, start = max(pc.light.y, 1e-3), g = pc.light.z;
+                HazeGrid grid = HazeGrid(ru.hazeGrid.xy);
+                ivec3 org = ru.hazeOrigin.xyz, camB = ivec3(floor(o));
+                vec3 sum = vec3(0.0);
+                float t = T0 + STEP * float(hash(seed) >> 8) / 16777216.0;
+                uint dbgSteps = 0u, dbgValid = 0u, dbgLit = 0u;
+                float dbgMax = 0.0, dbgMaxT = -1.0, dbgEnd = -1.0;
+                for (int i = 0; i < 96 && t < tEnd; i++, t += STEP) {
+                    ivec3 bl = ivec3(floor(o + dir * t));
+                    if (any(greaterThanEqual(abs(bl - camB), HAZE_HALF))) { dbgEnd = t; break; } // left the grid
+                    ivec3 b = bl + org;
+                    uvec4 v = grid.cell[hazeIndex(b)];
+                    dbgSteps++;
+                    if (v.z != hazeKey(b)) continue;
+                    vec3 L = vec3(unpackHalf2x16(v.x), unpackHalf2x16(v.y).x);
+                    dbgValid++;
+                    float lum = dot(L, vec3(0.333));
+                    if (lum > 1e-5) dbgLit++;
+                    if (lum > dbgMax) { dbgMax = lum; dbgMaxT = t; }
+                    float e = exp(-t / start);
+                    sum += L * ((1.0 - e) * exp(-sigma * (t - start * (1.0 - e))) * 0.5 * min(STEP, tEnd - t));
+                }
+                // rtGiDebug 512: the screen centre's ray, logged by the mod (Haze probe)
+                probeF(0u, tEnd); probeU(1u, dbgSteps); probeU(2u, dbgValid); probeU(3u, dbgLit); probeF(4u, dbgMax);
+                probeF(5u, dbgMaxT); probeF(6u, dbgEnd); probeV(7u, sum); probeU(10u, held ? pc.heldCount : 0u);
+                vec3 gridSum = sum;
+                float dbgNearD = 1e9, dbgNearT = -1.0;
+                if (held) {
+                    gInAir = true;
+                    uint count = min(pc.heldCount, HELD_MAX);
+                    HeldData hd = HeldData(pc.heldLights);
+                    for (uint i = 0u; i < count; i++) {
+                        uint b = i * 16u;
+                        uint kind = hd.data[b + 3u] & 0xFFu;
+                        if (kind == 2u) continue; // (lightning: the pack's flash)
+                        vec3 c = uintBitsToFloat(uvec3(hd.data[b], hd.data[b + 1u], hd.data[b + 2u]));
+                        float delta = dot(c - o, dir);
+                        float D = max(length(o + dir * delta - c), 0.05);
+                        bool dbgThis = D < dbgNearD;
+                        if (dbgThis) { dbgNearD = D; dbgNearT = delta; }
+                        float a0 = atan((T0 - delta) / D), a1 = atan((tEnd - delta) / D);
+                        if (a1 - a0 < 1e-5) continue;
+                        float part = 0.0;
+                        for (int k = 0; k < 8; k++) {
+                            float tt = clamp(delta + D * tan(mix(a0, a1, (float(k) + 0.5) / 8.0)), T0, tEnd);
+                            float r2 = D * D + (tt - delta) * (tt - delta);
+                            float pdf = D / ((a1 - a0) * r2);
+                            vec3 xx = o + dir * tt;
+                            float w = lightTarget(2, ivec3(0), i, xx, dir, false, false, true);
+                            if (w <= 0.0) continue;
+                            float e = exp(-tt / start);
+                            float cosT = dot(normalize(c - xx), dir);
+                            float phase = (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * cosT, 1e-4), 1.5); // 4pi x HG
+                            part += w * 0.5 * phase * (1.0 - e) * exp(-sigma * (tt - start * (1.0 - e))) / pdf;
+                        }
+                        vec3 colour = kind == 1u
+                                ? emitterColourOf((hd.data[b + 3u] >> 8) & 0xFFu, unpackTexcoord(hd.data[b + 5u]), unpackTexcoord(hd.data[b + 6u]), vec3(1.0))
+                                : glowColor(int(hd.data[b + 4u]), unpackTexcoord(hd.data[b + 7u]), vec3(1.0));
+                        sum += colour * (part / 8.0);
+                        if (dbgThis) probeF(23u, dot(colour * (part / 8.0), vec3(0.333)));
+                    }
+                    gInAir = false;
+                }
+                probeV(11u, sum - gridSum); probeF(14u, dbgNearD); probeF(15u, dbgNearT);
+                if (gProbe != uvec2(0u)) {
+                    // the nearest light box (a block's light: static lanterns, torches) to this ray, and the light grid's
+                    // value in its cell
+                    float bD = 1e9, bT = -1.0;
+                    ivec3 bCell = ivec3(0);
+                    uint boxes = 0u;
+                    ivec3 lastS = ivec3(-99999);
+                    for (float tt = 0.0; tt < tEnd + 2.0; tt += 2.0) {
+                        ivec3 s0 = ivec3(floor(o + dir * tt)) >> 4;
+                        for (int dz = -1; dz <= 1; dz++) for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+                            ivec3 s = s0 + ivec3(dx, dy, dz);
+                            if (all(lessThanEqual(abs(s - lastS), ivec3(1)))) continue; // (scanned at the last step)
+                            int slot;
+                            if (!sectionSlot(s, slot)) continue;
+                            SectionEntry e = sectionEntry(uint(slot));
+                            GlowData gd = GlowData(e.glow);
+                            for (uint k = 0u; k < min(e.glowCount, TORCH_MAX_PER_SECTION); k++) {
+                                uint corner = gd.data[k * 4u + 3u];
+                                vec3 centre = vec3(s * 16 + ivec3(corner & 63u, (corner >> 6) & 63u, (corner >> 12) & 63u) - 16) + 0.5;
+                                float dl = dot(centre - o, dir);
+                                if (dl < 0.0 || dl > tEnd + 2.0) continue;
+                                float D = length(o + dir * dl - centre);
+                                if (D < 3.0) boxes++;
+                                if (D < bD) { bD = D; bT = dl; bCell = ivec3(floor(centre)); }
+                            }
+                        }
+                        lastS = s0;
+                    }
+                    probeF(17u, bD); probeF(18u, bT); probeU(19u, boxes);
+                    if (bT >= 0.0) {
+                        ivec3 b = bCell + org + ivec3(0, -1, 0); // (the cell below the box: open air under a hanging lantern)
+                        uvec4 v = grid.cell[hazeIndex(b)];
+                        probeU(20u, v.z == hazeKey(b) ? 1u : 0u);
+                        probeV(25u, vec3(unpackHalf2x16(v.x), unpackHalf2x16(v.y).x));
+                        probeF(28u, unpackHalf2x16(v.y).y);
+                    }
+                }
+                probeU(16u, 7u);
+                return sum;
+            }
+
             void main() {
                 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
                 if (p.x >= pc.region.x || p.y >= pc.region.y) return;
-                int mode = (pc.region.w >> 2) & 3; // 0: GI, 1: reflections, 2: light cache
+                int mode = (pc.region.w >> 2) & 3; // 0: GI, 1: reflections, 2: light cache, 3: lit haze
+                if (mode == 3) {
+                    if (ru.hazeGrid.z == 0u) { hazeUpdate(p, (pc.region.w & 16) != 0, (pc.region.w & 32) != 0); return; }
+                    if (p == pc.region.xy / 2 && ru.dbgProbe.xy != uvec2(0u)) gProbe = ru.dbgProbe.xy;
+                    float depth = texelFetch(depthTex, p, 0).r;
+                    // (the direction from two points of the pixel's ray: view bobbing moves the eye a few centimetres)
+                    vec3 dir = normalize(worldPosAt(p, 0.02) - worldPosAt(p, 0.5));
+                    float tEnd = min(depth > 0.0 ? length(worldPos(p)) : 1e9, pc.cameraOffset.w);
+                    uint seed = hash(uint(p.x) * 2654435761u + hash(uint(p.y) * 40503u + uint(pc.region.z) * 9176u + 0x51ed27u));
+                    vec3 haze = hazeMarch(pc.cameraOffset.xyz, dir, tEnd, seed, (pc.region.w & 64) != 0 && pc.heldCount > 0u);
+                    // (a NaN / inf from a degenerate sample would spread through DLSS)
+                    if (any(isnan(haze)) || any(isinf(haze))) haze = vec3(0.0);
+                    ivec2 hq = p + ivec2(pc.region.x + 1, 0);
+                    // w: 6 + the ray's length (sqrt-encoded, 64 blocks = 0.99): composite5's denoiser keeps to similar lengths
+                    float wTag = 6.0 + 0.99 * sqrt(clamp(tEnd / pc.cameraOffset.w, 0.0, 1.0));
+                    if (hq.x < imageSize(img12).x) imageStore(img12, hq, vec4(min(haze, vec3(6e4)), wTag));
+                    // The snow flake in front on this pixel (the rain pass: w 9.02-9.98 = its distance): the light of the
+                    // lights around it (the light grid's cell + the held / swinging lights, unshadowed), in the same
+                    // units, into the quadrant below; w = 5.5. composite5 adds it to the flake's moonlight.
+                    vec4 rain = imageLoad(img12, p);
+                    ivec2 fq = p + ivec2(0, pc.region.y + 1);
+                    if (rain.w > 9.0 && rain.w < 10.0 && rain.y > 0.0 && fq.y < imageSize(img12).y) {
+                        float tf = pow(clamp((rain.w - 9.02) / 0.96, 0.0, 1.0), 2.0) * 64.0;
+                        vec3 xf = pc.cameraOffset.xyz + dir * max(tf, 0.3);
+                        ivec3 b = ivec3(floor(xf)) + ru.hazeOrigin.xyz;
+                        uvec4 v = HazeGrid(ru.hazeGrid.xy).cell[hazeIndex(b)];
+                        vec3 fl = v.z == hazeKey(b) ? vec3(unpackHalf2x16(v.x), unpackHalf2x16(v.y).x) : vec3(0.0);
+                        if ((pc.region.w & 64) != 0 && pc.heldCount > 0u) {
+                            gInAir = true;
+                            HeldData hd = HeldData(pc.heldLights);
+                            for (uint i = 0u; i < min(pc.heldCount, HELD_MAX); i++) {
+                                uint hb = i * 16u, kind = hd.data[hb + 3u] & 0xFFu;
+                                if (kind == 2u) continue;
+                                float w = lightTarget(2, ivec3(0), i, xf, dir, false, false, true);
+                                if (w <= 0.0) continue;
+                                vec3 colour = kind == 1u
+                                        ? emitterColourOf((hd.data[hb + 3u] >> 8) & 0xFFu, unpackTexcoord(hd.data[hb + 5u]), unpackTexcoord(hd.data[hb + 6u]), vec3(1.0))
+                                        : glowColor(int(hd.data[hb + 4u]), unpackTexcoord(hd.data[hb + 7u]), vec3(1.0));
+                                fl += colour * w;
+                            }
+                            gInAir = false;
+                        }
+                        if (any(isnan(fl)) || any(isinf(fl))) fl = vec3(0.0);
+                        imageStore(img12, fq, vec4(min(fl, vec3(6e4)), 5.5));
+                    }
+                    return;
+                }
                 bool reflection = mode == 1, cache = mode == 2;
                 ivec2 q;
                 vec3 dir, origin;
@@ -831,6 +1093,11 @@ final class RtGiPass {
                     emitters = !reflection && (pc.region.w & 32) != 0;
                     held = !reflection && (pc.region.w & 64) != 0 && pc.heldCount > 0u;
                     torchNormal = surfaceNormal;
+                    if (mode == 0 && ((pc.region.w >> 12) & 512) != 0 && p == pc.region.xy / 2 && ru.dbgProbe.xy != uvec2(0u)) {
+                        gProbe = ru.dbgProbe.xy;
+                        probeV(2u, w); probeV(5u, start.xyz); probeV(8u, surfaceNormal); probeV(11u, origin);
+                        probeU(14u, (torches ? 1u : 0u) | (held ? 2u : 0u)); probeU(34u, 2u); probeU(1u, 9u);
+                    }
                 }
 
                 float glowT[MAX_GLOW];
@@ -911,6 +1178,13 @@ final class RtGiPass {
                     else glow += directLight(origin, torchNormal, torchSeed, entityMask, torches, emitters, held, pomHit, pomCode);
                 }
                 if (mode == 0 && (!reuse || !(torches || emitters || held))) clearReservoir(resIdx);
+                if (gProbe != uvec2(0u)) { probeU(1u, uint(gDbgState)); probeU(0u, uint(pc.region.z)); }
+                // rtGiDebug 512: the direct light's state instead of the light: blue no light in range, green lit,
+                // blocked by: yellow opaque terrain, red alpha-tested terrain, magenta an entity, cyan Distant Horizons
+                if ((dbg & 512) != 0 && mode == 0 && !cache && (torches || emitters || held))
+                    glow = gDbgState == 0 ? vec3(0.0, 0.0, 0.4) : gDbgState == 1 ? vec3(0.0, 3.0, 0.0)
+                         : gDbgKind == 3 ? vec3(0.0, 3.0, 3.0) : gDbgKind == 2 ? vec3(3.0, 0.0, 3.0)
+                         : gDbgKind == 1 ? vec3(3.0, 0.0, 0.0) : vec3(3.0, 3.0, 0.0);
                 // rtGiDebug 128: the pixels taken for the first-person hand (their GI turns magenta)
                 if ((dbg & 128) != 0 && hand && !cache && !reflection) glow += vec3(30.0, 0.0, 30.0);
                 vec3 transmittance;
@@ -1139,7 +1413,7 @@ final class RtGiPass {
             nearestSampler = out.get(0);
         }
         RTBridge.LOGGER.info("[RTBridge] Ray traced {} ready (pack's rays on the RT cores, up to {} blocks)", MODE_NAMES[mode],
-                (int) (reflection ? MAX_REFLECTION_DISTANCE : MAX_DISTANCE));
+                (int) (reflection ? MAX_REFLECTION_DISTANCE : mode == MODE_LIT_HAZE ? LIT_HAZE_DISTANCE : MAX_DISTANCE));
     }
 
     static ByteBuffer compile(boolean positionFetch) {
@@ -1200,6 +1474,10 @@ final class RtGiPass {
         int fullW = out.getWidth(0), fullH = out.getHeight(0);
         int renderW = fullW / 2, renderH = fullH / 2; // SEUS HRR: one quadrant per buffer section
         int traceW = mode == MODE_LIGHT_CACHE ? fullW : renderW, traceH = mode == MODE_LIGHT_CACHE ? fullH : renderH;
+        if (mode == MODE_LIT_HAZE && hazeStage == 0) { // the light grid: x by (y, z)
+            traceW = HAZE_X;
+            traceH = HAZE_Y * HAZE_Z;
+        }
         int frame = SystemTimeUniforms.COUNTER.getAsInt();
         if (mode == MODE_GI) HashCache.beforeGiShading(rt, cb, frame); // (the pack's GI shading and cache pass follow)
 
@@ -1282,9 +1560,15 @@ final class RtGiPass {
             projectionInverse.get(0, pc);
             viewInverse.get(64, pc);
             pc.putFloat(128, (float) (cam.x - scene.originX())).putFloat(132, (float) (cam.y - scene.originY()))
-                    .putFloat(136, (float) (cam.z - scene.originZ())).putFloat(140, reflection ? reflectionDistance() : MAX_DISTANCE);
-            pc.putFloat(144, light.x).putFloat(148, light.y).putFloat(152, light.z)
-                    .putFloat(156, (float) Math.tan(Math.toRadians(DlssConfig.instance().rtSunRadius)));
+                    .putFloat(136, (float) (cam.z - scene.originZ()))
+                    .putFloat(140, reflection ? reflectionDistance() : mode == MODE_LIT_HAZE ? LIT_HAZE_DISTANCE : MAX_DISTANCE);
+            if (mode == MODE_LIT_HAZE) {
+                // (no sun here: the fog's extinction, its start, the phase function's asymmetry)
+                pc.putFloat(144, litHazeSigma).putFloat(148, packOption("PRECIP_FOG_START")).putFloat(152, LIT_HAZE_G).putFloat(156, 0f);
+            } else {
+                pc.putFloat(144, light.x).putFloat(148, light.y).putFloat(152, light.z)
+                        .putFloat(156, (float) Math.tan(Math.toRadians(DlssConfig.instance().rtSunRadius)));
+            }
             if (mode == MODE_LIGHT_CACHE) {
                 // the pack's FractedCameraPosition (fract of the camera position + 0.5, 1 instead of 0)
                 pc.putFloat(160, fixedFract(cam.x)).putFloat(164, fixedFract(cam.y)).putFloat(168, fixedFract(cam.z)).putFloat(172, 0f);
@@ -1297,13 +1581,13 @@ final class RtGiPass {
             boolean emitters = DlssConfig.instance().rtEmissiveShadows;
             // (held lights and lightning bolts share the records: a bolt's segments first)
             boolean heldOn = DlssConfig.instance().rtHeldLight > 0f;
-            boolean held = (mode == MODE_GI || mode == MODE_REFLECTIONS) && (heldOn || DlssConfig.instance().rtLightning > 0f && Lightning.active());
+            boolean held = (mode == MODE_GI || mode == MODE_REFLECTIONS || mode == MODE_LIT_HAZE) && (heldOn || DlssConfig.instance().rtLightning > 0f && Lightning.active());
             pc.putInt(176, traceW).putInt(180, traceH).putInt(184, frame)
                     .putInt(188, (glStyle ? 2 : 0) | (mode << 2) | (torches ? 16 : 0) | (emitters ? 32 : 0) | (held ? 64 : 0)
                     | (RayTracing.skyDimension() ? 0 : 128) | (mode == MODE_GI && normalAtlasView != 0 ? 256 : 0)
                     | (reflection && DlssConfig.instance().rtTorchBounce >= 0.99f ? 512 : 0)
                     | (reflection && DlssConfig.instance().rtEmissiveBounce >= 0.99f ? 1024 : 0)
-                    | (reflection ? 0 : DlssConfig.instance().rtGiDebug << 12));
+                    | (reflection || mode == MODE_LIT_HAZE ? 0 : DlssConfig.instance().rtGiDebug << 12));
             // std430 push block: uvec2 sectionTable @192, uvec2 sectionGrid @200, ivec2 gridRadius @208
             pc.putLong(192, scene.sectionTableAddress()).putLong(200, scene.sectionGridAddress())
                     .putInt(208, RtScene.GRID_R).putInt(212, RtScene.GRID_RY)
@@ -1337,6 +1621,19 @@ final class RtGiPass {
             } else {
                 prevReuseValid = false;
             }
+            if ((mode == MODE_GI || mode == MODE_LIT_HAZE && hazeStage == 1) && (DlssConfig.instance().rtGiDebug & 512) != 0) {
+                if (probe == null) {
+                    probe = rt.createBuffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+                    MemoryUtil.memSet(probe.mapped(), 0, 256);
+                    rt.flush(probe);
+                } else if (mode == MODE_GI) logProbe(scene);
+                else logHazeProbe();
+                reuseParams.putLong(144, probe.address());
+            }
+            if (mode == MODE_LIT_HAZE) {
+                reuseParams.putLong(160, hazeGrid.address()).putInt(168, hazeStage);
+                reuseParams.putInt(176, scene.originX()).putInt(180, scene.originY()).putInt(184, scene.originZ());
+            }
             rt.flush(reuseBuffer);
             rt.recycle(reuseBuffer);
 
@@ -1345,7 +1642,7 @@ final class RtGiPass {
             vkCmdPushConstants(cb, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
             vkCmdDispatch(cb, (traceW + 7) / 8, (traceH + 7) / 8, 1);
 
-            // hit data -> deferred1 samples it
+            // hit data -> deferred1 samples it (lit haze: composite5)
             RtScene.memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
@@ -1358,10 +1655,62 @@ final class RtGiPass {
         }
     }
 
+    /** This frame's fog extinction for the lit haze (set by runLitHaze). */
+    private float litHazeSigma;
+
+    /**
+     * Lit haze (MODE_LIT_HAZE), after composite4: the snow & rain fog lit by the lights around, into the render
+     * quadrant's right neighbour of colortex12 (composite5 adds it). Nothing runs while there is no rain or snow at the
+     * camera, with the pack's PRECIP_FOG off or its Lit Haze at 0, or with none of the mod's direct lights on.
+     */
+    void runLitHaze(VkCommandBuffer cb, RtScene scene, GpuTextureView out12, GpuTexture depth, boolean dlssJitter) {
+        if (out12 == null || !RayTracing.skyDimension()) return;
+        if (!RtRainPass.packBool("PRECIP_FOG") || packOption("PRECIP_LOCAL_LIGHT") <= 0f) return;
+        DlssConfig c = DlssConfig.instance();
+        if (!c.rtTorchShadows && !c.rtEmissiveShadows && c.rtHeldLight <= 0f) return;
+        org.joml.Vector4f weather = Weather.current();
+        if (weather.x <= 0.001f) return;
+        // the pack's PrecipFogSigma without its sky exposure (eyeBrightnessSmooth): composite5 multiplies by its own
+        float start = packOption("PRECIP_FOG_START");
+        float thunder = weather.z;
+        float snowVis = lerp(packOption("SNOW_VISIBILITY"), packOption("SNOW_STORM_VISIBILITY"), thunder);
+        float rainVis = lerp(packOption("RAIN_VISIBILITY"), packOption("RAIN_STORM_VISIBILITY"), thunder);
+        float snowSigma = 3f / Math.max(fogPath(snowVis, start), 1f), rainSigma = 3f / Math.max(fogPath(rainVis, start), 1f);
+        litHazeSigma = lerp(rainSigma, snowSigma, weather.y) * weather.x;
+        if (hazeGrid == null) {
+            hazeGrid = rt.createBuffer((long) HAZE_X * HAZE_Y * HAZE_Z * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+            vkCmdFillBuffer(cb, hazeGrid.handle(), 0, VK_WHOLE_SIZE, 0); // every cell empty (key 0)
+            RtScene.memoryBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        }
+        List<GpuTextureView> outs = List.of(out12, out12, out12, out12);
+        hazeStage = 0; // the light grid (its write -> the march: run's closing barrier)
+        run(cb, scene, outs, depth, depth, depth, dlssJitter);
+        hazeStage = 1;
+        run(cb, scene, outs, depth, depth, depth, dlssJitter);
+    }
+
+    /** Lit haze light grid: one cell (uvec4: rgb + sample count as halves, key) per block around the camera. */
+    private static final int HAZE_X = 128, HAZE_Y = 64, HAZE_Z = 128;
+    private RayTracing.Buffer hazeGrid;
+    private int hazeStage;
+
+    private static float fogPath(float d, float s) {
+        s = Math.max(s, 0.001f);
+        return (float) (d - s * (1.0 - Math.exp(-d / s)));
+    }
+
+    private static float lerp(float a, float b, float t) {
+        return a + (b - a) * t;
+    }
+
     // ---- ReSTIR DI (GI pass) ----------------------------------------------------------------------------------
 
-    /** std140 ReuseBlock (see the shader): mat4, 3 x vec4, uvec4, ivec4. */
-    private static final int REUSE_BYTES = 144;
+    /** std140 ReuseBlock (see the shader): mat4, 3 x vec4, uvec4, ivec4, uvec4 (debug probe), uvec4, ivec4 (lit haze). */
+    private static final int REUSE_BYTES = 192;
+    /** rtGiDebug 512: the screen centre's shadow ray (written by the shader, logged every second). */
+    private RayTracing.Buffer probe;
+    private long probeLogged;
     /** std430 Reservoir: ivec3 section, uint info, vec3 surface, float W, uint normal, float M, 2 x pad. */
     private static final int RESERVOIR_BYTES = 48;
     /** A reservoir counts for at most this many past samples (keeps old light picks from dominating). */
@@ -1481,7 +1830,53 @@ final class RtGiPass {
         }
     }
 
+    private void logHazeProbe() {
+        long now = System.currentTimeMillis();
+        if (now - probeLogged < 1000) return;
+        probeLogged = now;
+        org.lwjgl.util.vma.Vma.vmaInvalidateAllocation(rt.vma, probe.allocation(), 0, VK_WHOLE_SIZE);
+        long a = probe.mapped();
+        java.util.function.IntFunction<Float> f = i -> MemoryUtil.memGetFloat(a + 4L * i);
+        java.util.function.IntFunction<Integer> u = i -> MemoryUtil.memGetInt(a + 4L * i);
+        if (u.apply(16) != 7) return;
+        RTBridge.LOGGER.info(String.format("[RTBridge] Haze probe: ray %.1f blocks, left grid at %.1f; cells %d (valid %d, lit %d), brightest %.4g at %.1f; grid light (%.4g %.4g %.4g); held records %d, nearest %.1f from the ray at %.1f, their light (%.4g %.4g %.4g); sigma %.4g",
+                f.apply(0), f.apply(6), u.apply(1), u.apply(2), u.apply(3), f.apply(4), f.apply(5), f.apply(7), f.apply(8), f.apply(9),
+                u.apply(10), f.apply(14), f.apply(15), f.apply(11), f.apply(12), f.apply(13), litHazeSigma)
+                + String.format("; nearest held light's own share %.4g; light boxes near the ray %d, nearest %.1f from it at %.1f, grid below it: %s (%.4g %.4g %.4g, %.0f samples)",
+                f.apply(23), u.apply(19), f.apply(17), f.apply(18), u.apply(20) == 1 ? "valid" : "empty", f.apply(25), f.apply(26), f.apply(27), f.apply(28)));
+        MemoryUtil.memPutInt(a + 64, 0);
+        rt.flush(probe);
+    }
+
+    private void logProbe(RtScene scene) {
+        long now = System.currentTimeMillis();
+        if (now - probeLogged < 1000) return;
+        probeLogged = now;
+        org.lwjgl.util.vma.Vma.vmaInvalidateAllocation(rt.vma, probe.allocation(), 0, VK_WHOLE_SIZE);
+        long a = probe.mapped();
+        java.util.function.IntFunction<Float> f = i -> MemoryUtil.memGetFloat(a + 4L * i);
+        java.util.function.IntFunction<Integer> u = i -> MemoryUtil.memGetInt(a + 4L * i);
+        int ox = scene.originX(), oy = scene.originY(), oz = scene.originZ();
+        Vec3 cam = Minecraft.getInstance().gameRenderer.mainCamera().position();
+        java.util.function.IntFunction<String> wp = i -> String.format("(%.3f %.3f %.3f)", f.apply(i) + ox, f.apply(i + 1) + oy, f.apply(i + 2) + oz);
+        java.util.function.IntFunction<String> v = i -> String.format("(%.4f %.4f %.4f)", f.apply(i), f.apply(i + 1), f.apply(i + 2));
+        int state = u.apply(1);
+        StringBuilder b = new StringBuilder(String.format("[RTBridge] Probe frame %d cam (%.3f %.3f %.3f) dist %.2f state %d | surface rel %s start %s normal %s origin %s flags %d",
+                u.apply(0), cam.x, cam.y, cam.z, Math.sqrt(f.apply(2) * f.apply(2) + f.apply(3) * f.apply(3) + f.apply(4) * f.apply(4)), state,
+                v.apply(2), v.apply(5), v.apply(8), wp.apply(11), u.apply(14)));
+        if (state != 0 && state != 9) {
+            b.append(String.format(" | light kind %d section (%d %d %d) idx %d centre %s target %s tEnd %.3f o %s n %s",
+                    u.apply(16), (int) (float) f.apply(17), (int) (float) f.apply(18), (int) (float) f.apply(19), u.apply(20),
+                    wp.apply(21), wp.apply(24), f.apply(27), wp.apply(28), v.apply(31)));
+            if (u.apply(34) == 1) b.append(String.format(" | BLOCKED t %.4f custom %d material %d geom %d prim %d alpha %d tri %s %s %s",
+                    f.apply(35), u.apply(36), u.apply(37), u.apply(38), u.apply(39), u.apply(40), wp.apply(41), wp.apply(44), wp.apply(47)));
+        }
+        RTBridge.LOGGER.info(b.toString());
+    }
+
     void destroy() {
+        if (probe != null) rt.destroyBuffer(probe);
+        if (hazeGrid != null) rt.destroyBuffer(hazeGrid);
         for (int i = 0; i < 2; i++) if (reservoirs[i] != null) rt.destroyBuffer(reservoirs[i]);
         if (depthView != 0) vkDestroyImageView(rt.vk, depthView, null);
         vkDestroySampler(rt.vk, nearestSampler, null);

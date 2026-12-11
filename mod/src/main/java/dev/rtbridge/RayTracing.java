@@ -74,6 +74,9 @@ public final class RayTracing {
     private boolean godrayPassFailed, loggedShadowSkip;
     private RtRainPass rainPass;
     private boolean rainPassFailed;
+    /** The snow & rain fog lit by the lights around (RtGiPass.MODE_LIT_HAZE, after the rain pass). */
+    private RtGiPass litHazePass;
+    private boolean litHazePassFailed;
     private boolean failed;
     private boolean updatedThisFrame;
 
@@ -367,6 +370,18 @@ public final class RayTracing {
                     return;
                 }
                 rt.rainPass.run(rt.commandBuffer(), rt.scene, out12, targets.getDepthTexture(), targets.getDepthTextureNoTranslucents(), DlssFrame.recentlyEvaluated());
+            });
+            if (!rt.litHazePassFailed) rt.guard(() -> {
+                if (!rt.updatedThisFrame) rt.update();
+                GpuProfiler.mark("RT lit haze");
+                try {
+                    if (rt.litHazePass == null) rt.litHazePass = new RtGiPass(rt, RtGiPass.MODE_LIT_HAZE);
+                } catch (RuntimeException e) {
+                    rt.litHazePassFailed = true; // composite5's fog without the lights' glow
+                    RTBridge.LOGGER.error("[RTBridge] Ray traced lit haze unavailable", e);
+                    return;
+                }
+                rt.litHazePass.runLitHaze(rt.commandBuffer(), rt.scene, out12, targets.getDepthTexture(), DlssFrame.recentlyEvaluated());
             });
             return;
         }
@@ -674,6 +689,7 @@ public final class RayTracing {
         if (cachePass != null) cachePass.destroy();
         if (godrayPass != null) godrayPass.destroy();
         if (rainPass != null) rainPass.destroy();
+        if (litHazePass != null) litHazePass.destroy();
         scene.destroy();
         while (!retired.isEmpty()) retired.pollFirst().release().run();
         for (ArrayDeque<Buffer> free : pool.values()) for (Buffer b : free) destroyBuffer(b);

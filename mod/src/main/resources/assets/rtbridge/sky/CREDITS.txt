@@ -1,0 +1,7 @@
+sky.bin - RTBridge night sky data (baked by tools/sky/bake.py)
+
+Stars: Yale Bright Star Catalogue, 5th revised edition (Hoffleit & Warren 1991), via the Harvard-Smithsonian
+Center for Astrophysics (http://tdc-www.harvard.edu/catalogs/bsc5.html).
+
+Milky Way: Deep Star Maps 2020, "milkyway_2020_4k" (https://svs.gsfc.nasa.gov/4851/).
+Credit: NASA/Goddard Space Flight Center Scientific Visualization Studio. Gaia DR2: ESA/Gaia/DPAC.

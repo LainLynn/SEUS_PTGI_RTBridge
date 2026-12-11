@@ -7,12 +7,13 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/** GPU pass timing (logTiming): marks along Iris's world rendering. */
+/** GPU pass timing (logTiming): marks along Iris's world rendering; the night sky upload (StarSky) at its start. */
 @Mixin(value = IrisRenderingPipeline.class, remap = false)
 abstract class IrisRenderingPipelineMixin {
     @Inject(method = "beginLevelRendering", at = @At("HEAD"), require = 0)
     private void rtBridge$frameStart(CallbackInfo ci) {
         GpuProfiler.beginFrame();
+        dev.rtbridge.StarSky.beforeLevel(); // the night sky data for a newly loaded pack
     }
 
     @Inject(method = "renderShadows", at = @At("HEAD"), require = 0)

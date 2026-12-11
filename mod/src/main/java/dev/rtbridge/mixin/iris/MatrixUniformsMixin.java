@@ -21,5 +21,11 @@ abstract class MatrixUniformsMixin {
         // the shared wind (dev.rtbridge.Wind): now, and integrated over time (clouds)
         uniforms.uniform4f(UniformUpdateFrequency.PER_FRAME, "rtbridgeWind", dev.rtbridge.Wind::now);
         uniforms.uniform4f(UniformUpdateFrequency.PER_FRAME, "rtbridgeWindDrift", dev.rtbridge.Wind::drift);
+        // light pollution from the world's lights (dev.rtbridge.SkyGlow): horizon dome direction xy, dome, zenith glow
+        uniforms.uniform4f(UniformUpdateFrequency.PER_FRAME, "rtbridgeSkyGlow", dev.rtbridge.SkyGlow::uniform);
+        // precipitation at the camera for the pack's snow / rain fog (dev.rtbridge.Weather): amount, snow, thunder, 1
+        uniforms.uniform4f(UniformUpdateFrequency.PER_FRAME, "rtbridgeWeather", dev.rtbridge.Weather::uniform);
+        // polar lights (dev.rtbridge.Aurora): visibility, activity, time (s), the night's pattern seed
+        uniforms.uniform4f(UniformUpdateFrequency.PER_FRAME, "rtbridgeAurora", dev.rtbridge.Aurora::uniform);
     }
 }

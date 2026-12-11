@@ -83,6 +83,18 @@ abstract class ShadowRendererMixin {
         return original.call(self, level, dispatcher, pose, tickDelta, frustum, x, y, z);
     }
 
+    /** The pack's ENTITY_SHADOW_DISTANCE: entities beyond it are not built for the shadow pass (nor the RT scene). */
+    @WrapOperation(method = "extractVisibleEntities", require = 0, at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/client/renderer/entity/EntityRenderDispatcher;shouldRender(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/client/renderer/culling/Frustum;DDDF)Z"))
+    private boolean rtBridge$entityShadowDistance(net.minecraft.client.renderer.entity.EntityRenderDispatcher dispatcher,
+                                                  net.minecraft.world.entity.Entity entity,
+                                                  net.minecraft.client.renderer.culling.Frustum frustum,
+                                                  double camX, double camY, double camZ, float partialTick,
+                                                  Operation<Boolean> original) {
+        return EntityCapture.inShadowRange(entity, camX, camY, camZ)
+                && original.call(dispatcher, entity, frustum, camX, camY, camZ, partialTick);
+    }
+
     private static final String PREPARE_FRAME = "Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher;prepareFrame(Lnet/minecraft/client/renderer/SubmitNodeStorage;)Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher$PreparedFrame;";
 
     @Inject(method = "renderShadowPass", require = 0, at = @At(value = "INVOKE", target = PREPARE_FRAME))

@@ -40,8 +40,11 @@ import java.util.Map;
  * 2 unused.
  */
 public final class HeldLights {
-    static final int MAX = 16, RECORD_BYTES = 64;
+    static final int MAX = 64, RECORD_BYTES = 64; // (the shader's HELD_MAX: a village's swinging lanterns are 20-30)
     private static final double RANGE = 48.0;
+    // Physics Mod's light objects (swinging lanterns): as far as the lit haze reaches (RtGiPass.LIT_HAZE_DISTANCE, 64)
+    // and a little past it (at 48 a village's lanterns dropped out of the haze one by one as you walked away)
+    private static final double PHYSICS_RANGE = 72.0;
 
     private record Look(int kind, int material, int id, int uvMin, int uvMax, int mid) {
     }
@@ -173,7 +176,7 @@ public final class HeldLights {
             inst.toCamera().transformPosition(p.set(glow.x, glow.y, glow.z));
             double x = ox + p.x, y = oy + p.y, z = oz + p.z;
             double dx = x - cp.x, dy = y - cp.y, dz = z - cp.z, d2 = dx * dx + dy * dy + dz * dz;
-            if (d2 > RANGE * RANGE) continue;
+            if (d2 > PHYSICS_RANGE * PHYSICS_RANGE) continue;
             // its own triangles (and the chain just above) do not shadow it
             double[] box = {x - 0.45, y - 0.45, z - 0.45, x + 0.45, y + 0.7, z + 0.45};
             lights.add(new Light(x, y, z, look, d2, box));

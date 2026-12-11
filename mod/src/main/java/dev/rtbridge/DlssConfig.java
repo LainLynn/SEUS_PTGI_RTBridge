@@ -83,6 +83,16 @@ final class DlssConfig {
             # (it is still drawn). Applies live.
             rtLightning=1.0
 
+            # Living Wind installed (either edition): its wind drives the shader pack's wind (cloud drift, the ray
+            # traced rain's slant) instead of RTBridge's own. Living Wind's wind already follows the weather, so the
+            # pack options WIND_WEATHER and WIND_STORM do nothing then (WIND_STRENGTH and CLOUD_SPEED still apply).
+            # false = always RTBridge's own wind. Applies live.
+            livingWind=true
+
+            # Living Wind's strengths are smaller than RTBridge's (its clear-weather wind ~0.05-0.6, storms up to ~1.6;
+            # RTBridge's breeze ~1): its wind is multiplied by this for clouds and rain. Applies live.
+            livingWindScale=2.5
+
             # Experimental light reuse (ReSTIR DI) for the direct light from torches, light-emitting blocks and held
             # lights: each pixel's pick competes with the one it kept from last frame (shadow rays decide). Less noise
             # per frame, but the frames are correlated, so after the denoiser's temporal blending it is no cleaner
@@ -136,7 +146,9 @@ final class DlssConfig {
             # mobs, Physics Mod debris), 2 = no sky light for rays that leave, 4 = no sunlight at ray hits, 8 = what GI
             # rays hit stays black (no bounce at all), 16 = the light cache's rays find nothing (no multi-bounce),
             # 32 = the light cache's rays get no sky light, 64 = what the light cache's rays hit stays black,
-            # 128 = the pixels taken for the first-person hand turn magenta, 256 = the light cache's rays end after 3 blocks.
+            # 128 = the pixels taken for the first-person hand turn magenta, 256 = the light cache's rays end after 3 blocks,
+            # 512 = the direct light's state per pixel (blue none in range, green lit, blocked by: yellow opaque terrain,
+            # red alpha-tested terrain, magenta an entity, cyan Distant Horizons).
             rtGiDebug=0
 
             # Log GPU times and the presented frame rate every 15 seconds.
@@ -172,6 +184,8 @@ final class DlssConfig {
     float rtLavaLight = 3.0f;
     float rtHeldLight = 1.0f;
     float rtLightning = 1.0f;
+    boolean livingWind = true;
+    float livingWindScale = 2.5f;
     boolean rtLightReuse = false;
     boolean rtHashCache = true;
     int rtGiDebug;
@@ -183,6 +197,8 @@ final class DlssConfig {
     int rtDhDistance = 4096;
     /** Diagnostic, not written to the file: the debug view (rayTracing=debug) mirrored about this world Y (NaN: off). */
     double rtDebugMirrorY = Double.NaN;
+    /** Diagnostic, not written to the file: snow / rain flakes coloured by their distance to the surface behind them. */
+    boolean rtRainDebug;
     boolean rtOpacityMicromaps = true;
 
     private static DlssConfig instance;
@@ -220,6 +236,8 @@ final class DlssConfig {
         text = setLine(text, "rtLavaLight", Float.toString(rtLavaLight));
         text = setLine(text, "rtHeldLight", Float.toString(rtHeldLight));
         text = setLine(text, "rtLightning", Float.toString(rtLightning));
+        text = setLine(text, "livingWind", Boolean.toString(livingWind));
+        text = setLine(text, "livingWindScale", Float.toString(livingWindScale));
         text = setLine(text, "rtLightReuse", Boolean.toString(rtLightReuse));
         text = setLine(text, "rtHashCache", Boolean.toString(rtHashCache));
         text = setLine(text, "rtDistantHorizons", Boolean.toString(rtDistantHorizons));
@@ -332,10 +350,13 @@ final class DlssConfig {
                 rtHeldLight = 1.0f;
             }
             rtLightning = floatIn(p, "rtLightning", 1.0f, 0f, 20f);
+            livingWind = bool(p, "livingWind", true);
+            livingWindScale = floatIn(p, "livingWindScale", 2.5f, 0f, 20f);
             rtDistantHorizons = bool(p, "rtDistantHorizons", true);
             rtLightReuse = bool(p, "rtLightReuse", false);
             rtHashCache = bool(p, "rtHashCache", true);
             rtOpacityMicromaps = bool(p, "rtOpacityMicromaps", true);
+            rtRainDebug = bool(p, "rtRainDebug", false);
             try {
                 String mirror = p.getProperty("rtDebugMirrorY", "").trim();
                 rtDebugMirrorY = mirror.isEmpty() ? Double.NaN : Double.parseDouble(mirror);
@@ -348,7 +369,7 @@ final class DlssConfig {
                 rtDhDistance = 4096;
             }
             float oldRatio = hdrPeak / (float) hdrPaperWhite;
-            rtGiDebug = intIn(p, "rtGiDebug", 0, 0, 511);
+            rtGiDebug = intIn(p, "rtGiDebug", 0, 0, 1023);
             float oldFirefly = rtFireflyClamp;
             rtFireflyClamp = floatIn(p, "rtFireflyClamp", 0f, 0f, 100f);
             boolean fireflyChanged = oldFirefly != rtFireflyClamp;

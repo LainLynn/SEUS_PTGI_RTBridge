@@ -16,6 +16,12 @@ import java.util.SplittableRandom;
  * rtbridgeWindDrift = their integrals over real time (what clouds move by: integrating keeps them from jumping when
  * the wind changes). The pack combines them with its options: calm + storm x (WIND_STORM - 1) when WIND_WEATHER is
  * on, times WIND_STRENGTH. The game being paused stops it.
+ * <p>
+ * With Living Wind installed (config livingWind=auto) its wind replaces this one ({@link LivingWindCompat}): clouds
+ * follow its dimension-wide wind, the mod's rain its wind at the camera (biome and altitude included). Living Wind's
+ * wind already contains the weather, so the storm part is then 0 (the pack's WIND_WEATHER / WIND_STORM do nothing);
+ * its strengths (~0.05-0.6 in clear weather, up to ~1.6 in storms) are scaled by livingWindScale. Its own simulation
+ * keeps running underneath, so the wind continues smoothly if Living Wind's state goes away.
  */
 public final class Wind {
     private static final SplittableRandom random = new SplittableRandom();
@@ -23,6 +29,9 @@ public final class Wind {
     private static double strength = 1.0, gust = 1.0;
     private static double calmX = 1.0, calmZ, stormX, stormZ;
     private static double driftCalmX, driftCalmZ, driftStormX, driftStormZ;
+    private static double rainX = 1.0, rainZ;
+    private static boolean living;
+    private static final double[] lw = new double[4];
     private static long last;
     private static final Vector4f now = new Vector4f(), drift = new Vector4f();
 
@@ -51,6 +60,22 @@ public final class Wind {
         double storm = rain + 0.5 * thunder;
         stormX = calmX * storm;
         stormZ = calmZ * storm;
+        rainX = calmX;
+        rainZ = calmZ;
+        living = false;
+        DlssConfig cfg = DlssConfig.instance();
+        if (cfg.livingWind && LivingWindCompat.present()) {
+            net.minecraft.world.phys.Vec3 cam = mc.gameRenderer.mainCamera().position();
+            double k = cfg.livingWindScale;
+            if (LivingWindCompat.read(cam.x, cam.y, cam.z, 0.05, lw)) {
+                living = true;
+                calmX = lw[0] * k;
+                calmZ = lw[1] * k;
+                stormX = stormZ = 0.0;
+                rainX = lw[2] * k;
+                rainZ = lw[3] * k;
+            }
+        }
         driftCalmX += calmX * dt;
         driftCalmZ += calmZ * dt;
         driftStormX += stormX * dt;
@@ -77,8 +102,12 @@ public final class Wind {
         }
     }
 
-    /** The wind for the mod's rain: calm + storm x (storm factor - 1), x and z (before the pack's WIND_STRENGTH). */
+    /**
+     * The wind for the mod's rain: calm + storm x (storm factor - 1), x and z (before the pack's WIND_STRENGTH); with
+     * Living Wind its wind at the camera.
+     */
     static synchronized double[] combined(boolean weather, double stormFactor) {
+        if (living) return new double[]{rainX, rainZ};
         double k = weather ? stormFactor - 1.0 : 0.0;
         return new double[]{calmX + stormX * k, calmZ + stormZ * k};
     }

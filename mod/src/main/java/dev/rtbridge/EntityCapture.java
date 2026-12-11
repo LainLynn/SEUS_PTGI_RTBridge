@@ -14,11 +14,13 @@ import net.irisshaders.iris.shadows.ShadowRenderer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.StagedVertexBuffer;
 import net.minecraft.client.renderer.rendertype.PreparedRenderType;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -137,12 +139,24 @@ public final class EntityCapture {
         }
         Matrix4f toWorld = new Matrix4f(ShadowRenderer.MODELVIEW).invert();
 
-        // Pass 1: count quads of usable draws.
+        // Pass 1: the usable draws (decided once per render type and vertex format: many draws share them) and
+        // their quad count.
         ((StagedVertexBufferAccessor) buffer).rtBridge$finishLastVertexBuilder();
         List<StagedVertexBuffer.Draw> draws = ((StagedVertexBufferAccessor) buffer).rtBridge$draws();
+        IdentityHashMap<PreparedRenderType, Boolean> typeOk = new IdentityHashMap<>();
+        IdentityHashMap<VertexFormat, Boolean> formatOk = new IdentityHashMap<>();
+        List<StagedVertexBuffer.Draw> usableDraws = new ArrayList<>(draws.size());
+        List<PreparedRenderType> usableTypes = new ArrayList<>(draws.size());
         int totalQuads = 0;
         for (StagedVertexBuffer.Draw draw : draws) {
-            if (usable(draw) != null) totalQuads += ((StagedDrawAccessor) draw).rtBridge$vertexCount() / 4;
+            PreparedRenderType type = drawTypes.get(draw);
+            if (type == null) continue;
+            StagedDrawAccessor d = (StagedDrawAccessor) draw;
+            if (!typeOk.computeIfAbsent(type, t -> solidType(t, d.rtBridge$primitiveTopology()))) continue;
+            if (!formatOk.computeIfAbsent(d.rtBridge$format(), EntityCapture::usableFormat)) continue;
+            usableDraws.add(draw);
+            usableTypes.add(type);
+            totalQuads += d.rtBridge$vertexCount() / 4;
         }
         totalQuads = Math.min(totalQuads, MAX_QUADS);
 
@@ -161,11 +175,10 @@ public final class EntityCapture {
         int quad = 0;
         float minX = Float.MAX_VALUE, minY = Float.MAX_VALUE, minZ = Float.MAX_VALUE, maxX = -Float.MAX_VALUE, maxY = -Float.MAX_VALUE, maxZ = -Float.MAX_VALUE;
 
-        for (StagedVertexBuffer.Draw draw : draws) {
+        for (int di = 0; di < usableDraws.size(); di++) {
             if (quad >= totalQuads) break;
-            PreparedRenderType type = usable(draw);
-            if (type == null) continue;
-            StagedDrawAccessor d = (StagedDrawAccessor) draw;
+            PreparedRenderType type = usableTypes.get(di);
+            StagedDrawAccessor d = (StagedDrawAccessor) usableDraws.get(di);
             VertexFormat format = d.rtBridge$format();
             int stride = format.getVertexSize();
             int posOffset = format.getElement("Position").offset();
@@ -226,20 +239,55 @@ public final class EntityCapture {
         }
     }
 
-    /** The draw's render type if it is a solid entity surface with float positions / texture coordinates in quads. */
-    private static PreparedRenderType usable(StagedVertexBuffer.Draw draw) {
-        PreparedRenderType type = drawTypes.get(draw);
-        if (type == null) return null;
-        StagedDrawAccessor d = (StagedDrawAccessor) draw;
+    /** A solid entity surface drawn as quads (logged once per render type name). */
+    private static boolean solidType(PreparedRenderType type, PrimitiveTopology topology) {
         String name = type.name();
         boolean solid = SOLID_TYPES.contains(name);
         if (loggedTypes.add(name))
-            RTBridge.LOGGER.info("[RTBridge] Ray tracing: shadow pass render type '{}' ({}, {})", name, d.rtBridge$primitiveTopology(),
+            RTBridge.LOGGER.info("[RTBridge] Ray tracing: shadow pass render type '{}' ({}, {})", name, topology,
                     solid ? "into the RT scene" : "skipped");
-        if (!solid || d.rtBridge$primitiveTopology() != PrimitiveTopology.QUADS) return null;
-        VertexFormat format = d.rtBridge$format();
-        if (!format.contains("Position") || !format.contains("UV0")) return null;
-        if (format.getElement("Position").format() != GpuFormat.RGB32_FLOAT || format.getElement("UV0").format() != GpuFormat.RG32_FLOAT) return null;
-        return type;
+        return solid && topology == PrimitiveTopology.QUADS;
+    }
+
+    /** Float positions and texture coordinates. */
+    private static boolean usableFormat(VertexFormat format) {
+        if (!format.contains("Position") || !format.contains("UV0")) return false;
+        return format.getElement("Position").format() == GpuFormat.RGB32_FLOAT && format.getElement("UV0").format() == GpuFormat.RG32_FLOAT;
+    }
+
+    // ---- entity shadow distance ----------------------------------------------------------------------
+
+    private static int rangeFrame = Integer.MIN_VALUE;
+    private static double rangeSq = Double.POSITIVE_INFINITY;
+    private static float loggedRange = Float.NaN;
+
+    /**
+     * Whether Iris's shadow pass should build this entity: within the pack's ENTITY_SHADOW_DISTANCE (blocks, 0 = no
+     * limit) of the camera. Iris builds every entity in loaded chunks there, all frames, whether it can be seen or
+     * not (Entity Culling does not reach this pass), and animated models (Fresh Animations) make that the largest
+     * CPU cost of the frame in forests and towns.
+     */
+    public static boolean inShadowRange(Entity entity, double camX, double camY, double camZ) {
+        int frame = net.irisshaders.iris.uniforms.SystemTimeUniforms.COUNTER.getAsInt();
+        if (frame != rangeFrame) {
+            rangeFrame = frame;
+            float d = packOption("ENTITY_SHADOW_DISTANCE", 0f);
+            rangeSq = d > 0f ? (double) d * d : Double.POSITIVE_INFINITY;
+            if (d != loggedRange) {
+                loggedRange = d;
+                RTBridge.LOGGER.info("[RTBridge] Entity shadow distance: {}", d > 0f ? Math.round(d) + " blocks" : "no limit");
+            }
+        }
+        return rangeSq == Double.POSITIVE_INFINITY || entity.distanceToSqr(camX, camY, camZ) <= rangeSq;
+    }
+
+    private static float packOption(String name, float fallback) {
+        try {
+            return net.irisshaders.iris.Iris.getCurrentPack()
+                    .map(pack -> Float.parseFloat(pack.getShaderPackOptions().getOptionValues().getStringValueOrDefault(name).trim()))
+                    .orElse(fallback);
+        } catch (RuntimeException e) {
+            return fallback;
+        }
     }
 }
