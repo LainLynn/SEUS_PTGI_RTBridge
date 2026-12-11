@@ -13,10 +13,7 @@ Generation and Reflex) to Iris on Minecraft's Vulkan backend. It comes with an i
 - Linux or Windows, 64-bit (x86-64)
 - Minecraft **26.3** with **Fabric Loader 0.20+** and **Java 25** (any launcher; Prism Launcher is used in the
   examples below)
-- **Sodium** and an **Iris build with Vulkan support** for 26.3 (acquired from the unstable-releases channel in the Iris Project discord server https://discord.gg/the-iris-project-774352792659820594; the Distant Horizons build that works with this setup can also be found there), both installed in the same instance. The Iris and Sodium versions have to match each other:
-  - **Iris 1.12.1** needs **Sodium 0.9.3-beta.5 or newer** (tested with Sodium 0.9.3). With an older Sodium the game
-    crashes at launch, even though the launcher lets the combination through.
-  - **Iris 1.12.0** (snapshot builds) goes with Sodium 0.9.3-beta.1.
+- **Iris 1.12.3 or newer** and the **Sodium** version it requires, both installed in the same instance.
 - **Java 17 or newer** to run the installer. The Java your launcher uses for Minecraft works.
 - **SEUS PTGI HRR Test 2.1**, downloaded from [Sonic Ether's Patreon](https://www.patreon.com/sonicether) as
   `SEUS PTGI HRR Test 2.1.zip`. Keep the original zip as downloaded: the installer checks it and rejects modified
@@ -24,12 +21,10 @@ Generation and Reflex) to Iris on Minecraft's Vulkan backend. It comes with an i
 
 Optional: Distant Horizons and Physics Mod are supported when they are installed.
 
-- **Distant Horizons 3.3.5+**. With **Iris 1.12.1** it has to be a recent 3.3.5 dev build (the one from the Iris
-  discord): older 3.3.5 builds make Iris fail when the shader pack loads (`NoClassDefFoundError:
-  EDhApiTerrainRenderPass` in the log). With these newer builds, Distant Horizons' terrain only shows up in ray
-  traced reflections and shadows from RTBridge 1.2.1 on.
+- **Distant Horizons 3.3.4 or newer**. Its terrain shows up in ray traced reflections and shadows from RTBridge
+  1.2.1 on.
 - **Physics Mod** (tested on version 3.2.5). Some of its functionality has issues with Sodium versions above
-  0.9.3-beta.1, which includes every Sodium version Iris 1.12.1 works with.
+  0.9.3-beta.1.
 
 ## Installation
 
