@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "rtbridge",
-  "version": "1.2.2",
+  "version": "1.3.0",
   "name": "RTBridge (experimental)",
   "description": "Personal experiment: NVIDIA DLSS Super Resolution, Ray Reconstruction, Frame Generation and Reflex (plus AMD FSR 3.1 frame generation) for Iris on Minecraft's Vulkan backend.",
   "authors": ["lainlynn"],
@@ -18,5 +18,8 @@
   },
   "recommends": {
     "iris": "*"
+  },
+  "suggests": {
+    "livingwind": "*"
   }
 }

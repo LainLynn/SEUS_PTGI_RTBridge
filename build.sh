@@ -50,7 +50,7 @@ CP=$(printf '%s:' \
 "$JDK/javac" --release 25 -proc:none -Xlint:-options -cp "$CP" -d "$OUT/classes" \
   $(find "$ROOT/mod/src/main/java" -name '*.java')
 cp -r "$ROOT/mod/src/main/resources/." "$OUT/classes/"
-JAR="$OUT/rtbridge-1.2.2.jar"
+JAR="$OUT/rtbridge-1.3.0.jar"
 rm -f "$JAR"
 "$JDK/jar" --create --file "$JAR" -C "$OUT/classes" .
 echo "built $JAR"
