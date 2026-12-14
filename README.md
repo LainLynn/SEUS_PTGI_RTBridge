@@ -23,8 +23,8 @@ Optional: Distant Horizons and Physics Mod are supported when they are installed
 
 - **Distant Horizons 3.3.4 or newer**. Its terrain shows up in ray traced reflections and shadows from RTBridge
   1.2.1 on.
-- **Physics Mod** (tested on version 3.2.5). Some of its functionality has issues with Sodium versions above
-  0.9.3-beta.1.
+- **Physics Mod 3.2.8 or newer** (Physics Mod Pro v190b), which supports Iris's Vulkan build. Older versions crash
+  with Sodium 0.9.4 when a mob dies.
 
 ## Installation
 

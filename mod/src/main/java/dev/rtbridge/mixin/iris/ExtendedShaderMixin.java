@@ -47,16 +47,18 @@ abstract class ExtendedShaderMixin {
     /**
      * Physics Mod's ripple (2D) and foam (3D) textures for the patched pack's water program, taken from the draw like
      * Iris's own glint texture. Draws without them get a placeholder of the right type (they never sample it).
+     * The pack names them rtbridge_physicsRipples / rtbridge_physicsFoam: Physics Mod 3.2.8+ binds every physics_*
+     * sampler of a program itself and throws on draws that don't carry its textures (ordinary water).
      */
     @WrapOperation(method = "<init>", at = @At(value = "INVOKE", target = "Lnet/irisshaders/iris/samplers/ProgramSamplers;finish()V"))
     private void rtBridge$physicsOceanTextures(ProgramSamplers samplers, Operation<Void> original) {
         if (PhysicsModCompat.present()) {
             samplers.addDrawTextureSampler(new SamplerHolder.TextureBinding("rtbridge/physics_ripples",
                     () -> rtBridge$drawTexture("physics_ripples", false), () -> GlSampler.LINEAR,
-                    () -> rtBridge$drawSampler("physics_ripples")), false, "physics_ripples");
+                    () -> rtBridge$drawSampler("physics_ripples")), false, "rtbridge_physicsRipples");
             samplers.addDrawTextureSampler(new SamplerHolder.TextureBinding("rtbridge/physics_foam",
                     () -> rtBridge$drawTexture("physics_foam", true), () -> GlSampler.LINEAR_REPEAT,
-                    () -> rtBridge$drawSampler("physics_foam")), false, "physics_foam");
+                    () -> rtBridge$drawSampler("physics_foam")), false, "rtbridge_physicsFoam");
         }
         original.call(samplers);
     }
