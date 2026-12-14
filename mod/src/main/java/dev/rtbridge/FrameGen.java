@@ -287,14 +287,24 @@ final class FrameGen {
             } else {
                 clipToPrevClip = new Matrix4f();
             }
+            // DLSS-FG reads clip space like its inputs: y = +1 at the image's first row and depth as stored (0..1,
+            // near = 1 here: Minecraft keeps (1 - z) / 2 of the OpenGL-style z). Iris's matrices are OpenGL-style
+            // (y up, z -1..1) and our images are stored bottom-up, so: y' = -y, z' = (w - z) / 2. With the OpenGL
+            // ones the camera motion was right only while it was zero: DLSS-FG learned to distrust the matrices while
+            // moving, trusted them again while the camera stood still, and the terrain jumped on moving off.
+            Matrix4f toDlssClip = new Matrix4f().m11(-1f).m22(-0.5f).m32(0.5f);
+            Matrix4f fromDlssClip = new Matrix4f(toDlssClip).invert();
+            clipToPrevClip = new Matrix4f(toDlssClip).mul(clipToPrevClip).mul(fromDlssClip);
             Matrix4f prevClipToClip = new Matrix4f(clipToPrevClip).invert();
             Matrix4f invView = new Matrix4f(view).invert();
-            Matrix4f invProj = new Matrix4f(proj).invert();
+            Matrix4f viewToDlssClip = new Matrix4f(toDlssClip).mul(proj);
+            Matrix4f dlssClipToView = new Matrix4f(viewToDlssClip).invert();
 
             float[] f = new float[84];
             // JOML stores column-major; that equals NGX's row-major post-multiplication layout.
-            proj.get(f, 0);
-            invProj.get(f, 16);
+            // (FSR reads none of the matrices; near / far / FOV below come from the OpenGL-style projection.)
+            viewToDlssClip.get(f, 0);
+            dlssClipToView.get(f, 16);
             clipToPrevClip.get(f, 32);
             prevClipToClip.get(f, 48);
             f[64] = (float) camPos.x; f[65] = (float) camPos.y; f[66] = (float) camPos.z;

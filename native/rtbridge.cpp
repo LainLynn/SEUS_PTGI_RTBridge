@@ -27,6 +27,7 @@
 #include <deque>
 #include <thread>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -1034,11 +1035,17 @@ int fgEvaluateImpl(const uint64_t *handles, const int32_t *ints, const float *fl
         op.cameraAspectRatio = floats[79];
         op.jitterOffset[0] = floats[80];
         op.jitterOffset[1] = floats[81];
-        op.mvecScale[0] = floats[82];
-        op.mvecScale[1] = floats[83];
+        // floats[82..83] scale the motion vectors to render pixels (what DLSS-SR/RR and FSR take); DLSS-FG's mvecScale
+        // normalises them to [-1, 1] instead (Streamline: 1 / size for pixel motion vectors). The pixel scale made
+        // DLSS-FG's motion vectors render-width times too large.
+        op.mvecScale[0] = floats[82] / static_cast<float>(renderW);
+        op.mvecScale[1] = floats[83] / static_cast<float>(renderH);
         op.colorBuffersHDR = ints[17] != 0;
         op.depthInverted = ints[16] != 0;
         op.cameraMotionIncluded = true;
+        // The value that marks an invalid (unwritten) motion vector. Left at 0 by op{}, every motionless pixel counted
+        // as invalid. Streamline's default: a value our motion vectors never take.
+        op.motionVectorsInvalidValue = std::numeric_limits<float>::max();
         op.reset = ints[15] != 0 || created;
         op.mvecsSubrectBase = {static_cast<unsigned>(ints[13]), static_cast<unsigned>(ints[14])};
         op.mvecsSubrectSize = {renderW, renderH};
