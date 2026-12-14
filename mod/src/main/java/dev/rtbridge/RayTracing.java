@@ -83,7 +83,13 @@ public final class RayTracing {
     private record Retired(long submitIndex, Runnable release) {}
 
     /** A VMA buffer with its device address (and host pointer when mapped). */
-    record Buffer(long handle, long allocation, long address, long mapped, long size, int usage) {}
+    record Buffer(long handle, long allocation, long address, long mapped, long size, int usage, boolean deviceLocal) {}
+
+    // Where host-written buffers landed (diagnostics: shaders read section / Distant Horizons records on every ray hit,
+    // which is slow from system memory). Bytes alive now: [0] in VRAM (resizable BAR), [1] in system memory; storage
+    // buffers (the records shaders read) and everything else (per-frame inputs, uniforms) separately.
+    private final long[] hostStorageBytes = new long[2], hostOtherBytes = new long[2];
+    private final Set<Integer> loggedSystemMemory = new java.util.HashSet<>();
 
     // Reused short-lived buffers (per-frame BLAS / TLAS inputs, scratch): creating and freeing a few MB of buffers
     // every frame cost about a millisecond of CPU time per frame and caused hitches. Keyed by usage (+ host bit).
@@ -110,6 +116,7 @@ public final class RayTracing {
             VkPhysicalDeviceProperties2 props = VkPhysicalDeviceProperties2.calloc(stack).sType$Default().pNext(asProps.address());
             vkGetPhysicalDeviceProperties2(vk.getPhysicalDevice(), props);
             scratchAlignment = Math.max(256, asProps.minAccelerationStructureScratchOffsetAlignment());
+            logMemoryHeaps(stack);
         }
         opacity = createOpacity();
         scene = new RtScene(this);
@@ -585,8 +592,19 @@ public final class RayTracing {
             check(vmaCreateBuffer(vma, bi, ai, pBuffer, pAllocation, info), "vmaCreateBuffer");
             long buffer = pBuffer.get(0);
             long address = vkGetBufferDeviceAddress(vk, VkBufferDeviceAddressInfo.calloc(stack).sType$Default().buffer(buffer));
+            boolean deviceLocal = true;
+            if (hostVisible) {
+                java.nio.IntBuffer flags = stack.mallocInt(1);
+                vmaGetAllocationMemoryProperties(vma, pAllocation.get(0), flags);
+                deviceLocal = (flags.get(0) & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+                long[] bytes = (usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0 ? hostStorageBytes : hostOtherBytes;
+                bytes[deviceLocal ? 0 : 1] += size;
+                if (!deviceLocal && loggedSystemMemory.add(usage))
+                    RTBridge.LOGGER.info("[RTBridge] Ray tracing memory: host-written buffers with usage 0x{} are in system memory (first: {} KB)",
+                            Integer.toHexString(usage), size / 1024);
+            }
             return new Buffer(buffer, pAllocation.get(0), address, hostVisible ? info.pMappedData() : 0L, size,
-                    usage | (hostVisible ? Integer.MIN_VALUE : 0));
+                    usage | (hostVisible ? Integer.MIN_VALUE : 0), deviceLocal);
         }
     }
 
@@ -609,6 +627,50 @@ public final class RayTracing {
         }
         long rounded = Math.max(POOL_MIN_SIZE, Long.highestOneBit(Math.max(size, 1) - 1) << 1);
         return createBuffer(rounded, usage, hostVisible);
+    }
+
+    // ---- uploads into VRAM ---------------------------------------------------------------------------
+    // Data shaders read on every ray hit (section / Distant Horizons quad records) lives in VRAM: without resizable BAR
+    // the CPU can only write a ~256 MB window of it directly, and the rest of host-written memory is system memory
+    // the GPU reads across PCIe. It is written into a staging chunk and copied in the frame's command buffer.
+
+    private static final long STAGING_CHUNK = 8L << 20;
+    private Buffer staging;
+    private long stagingUsed, stagingSubmit = -1;
+    private boolean uploadsRecorded;
+
+    /** A buffer in VRAM (not host-visible), filled with {@link #upload}. */
+    Buffer createDeviceBuffer(long size, int usage) {
+        return createBuffer(size, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    }
+
+    /** Copies {@code bytes} from host memory {@code src} into {@code dst} at {@code dstOffset}, in this frame's command buffer. */
+    void upload(VkCommandBuffer cb, Buffer dst, long dstOffset, long src, long bytes) {
+        if (bytes <= 0) return;
+        long submit = currentSubmitIndex();
+        if (staging == null || stagingSubmit != submit || stagingUsed + bytes > staging.size()) {
+            staging = pooledBuffer(Math.max(bytes, STAGING_CHUNK), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+            recycle(staging); // (back to the pool once this frame is done on the GPU; filled until then)
+            stagingSubmit = submit;
+            stagingUsed = 0;
+        }
+        long offset = stagingUsed;
+        stagingUsed = (offset + bytes + 15) & ~15L;
+        org.lwjgl.system.MemoryUtil.memCopy(src, staging.mapped() + offset, bytes);
+        flush(staging);
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            vkCmdCopyBuffer(cb, staging.handle(), dst.handle(),
+                    org.lwjgl.vulkan.VkBufferCopy.calloc(1, stack).srcOffset(offset).dstOffset(dstOffset).size(bytes));
+        }
+        uploadsRecorded = true;
+    }
+
+    /** After the scene update: this frame's uploads -> the shaders that read them. */
+    void finishUploads(VkCommandBuffer cb) {
+        if (!uploadsRecorded) return;
+        uploadsRecorded = false;
+        RtScene.memoryBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     }
 
     /** Back to the pool once the GPU has finished the frame being recorded. */
@@ -642,6 +704,10 @@ public final class RayTracing {
     }
 
     void destroyBuffer(Buffer buffer) {
+        if (buffer.mapped() != 0) {
+            long[] bytes = (buffer.usage() & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0 ? hostStorageBytes : hostOtherBytes;
+            bytes[buffer.deviceLocal() ? 0 : 1] -= buffer.size();
+        }
         vmaDestroyBuffer(vma, buffer.handle(), buffer.allocation());
     }
 
@@ -696,6 +762,31 @@ public final class RayTracing {
         pool.clear();
         pooledSince.clear();
         vmaDestroyAllocator(vma);
+    }
+
+    /** One line: where the host-written ray tracing buffers alive now are (see hostStorageBytes). */
+    String memoryStats() {
+        long mb = 1024 * 1024;
+        return String.format("host-written buffers: records/storage %d MB in VRAM, %d MB in system memory; other %d MB in VRAM, %d MB in system memory",
+                hostStorageBytes[0] / mb, hostStorageBytes[1] / mb, hostOtherBytes[0] / mb, hostOtherBytes[1] / mb);
+    }
+
+    /** Logs the device's memory heaps and whether the CPU can write VRAM directly (resizable BAR) and how much. */
+    private void logMemoryHeaps(MemoryStack stack) {
+        org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties mp = org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties.calloc(stack);
+        vkGetPhysicalDeviceMemoryProperties(vk.getPhysicalDevice(), mp);
+        StringBuilder b = new StringBuilder();
+        long barHeap = -1;
+        for (int i = 0; i < mp.memoryTypeCount(); i++) {
+            int f = mp.memoryTypes(i).propertyFlags(), heap = mp.memoryTypes(i).heapIndex();
+            int both = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+            if ((f & both) == both) barHeap = Math.max(barHeap, mp.memoryHeaps(heap).size());
+        }
+        for (int h = 0; h < mp.memoryHeapCount(); h++)
+            b.append(h > 0 ? ", " : "").append(mp.memoryHeaps(h).size() / (1024 * 1024)).append(" MB")
+                    .append((mp.memoryHeaps(h).flags() & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 ? " (VRAM)" : "");
+        RTBridge.LOGGER.info("[RTBridge] Ray tracing memory: heaps {}; CPU-writable VRAM: {}", b,
+                barHeap < 0 ? "none" : barHeap / (1024 * 1024) + " MB heap" + (barHeap > 512L * 1024 * 1024 ? " (resizable BAR)" : " (small BAR window)"));
     }
 
     static void check(int result, String what) {

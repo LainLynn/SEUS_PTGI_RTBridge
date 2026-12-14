@@ -63,6 +63,7 @@ final class RtDh {
         long section;
         boolean orphan; // its container is gone; kept as the stand-in until the section's new container is built
         int orphanSince;
+        boolean freed;
     }
 
     private final RayTracing rt;
@@ -96,9 +97,14 @@ final class RtDh {
     private long triangles;
     private boolean loggedFirst;
 
+    private final BlasCompaction compaction;
+    /** Models built this frame (their compacted sizes are queried after the build). */
+    private final List<Model> builtThisFrame = new ArrayList<>();
+
     RtDh(RayTracing rt, RtScene scene) {
         this.rt = rt;
         this.scene = scene;
+        this.compaction = new BlasCompaction(rt);
     }
 
     /** New BLASes, then this frame's instances (before the TLAS build). */
@@ -140,6 +146,8 @@ final class RtDh {
                 free(m);
             }
         }
+
+        compaction.run(cb); // (before the instances below: they carry the new BLAS addresses)
 
         Minecraft mc = Minecraft.getInstance();
         Vec3 cam = mc.gameRenderer.mainCamera().position();
@@ -217,7 +225,67 @@ final class RtDh {
                     VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
                     KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                     VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+            if (!builtThisFrame.isEmpty()) {
+                queryCompactedSizes(cb, builtThisFrame.toArray(new Model[0]));
+                builtThisFrame.clear();
+            }
         }
+    }
+
+    /** After a build batch: its models' cell BLASes are copied into their compacted size once the GPU is done with it. */
+    private void queryCompactedSizes(VkCommandBuffer cb, Model[] built) {
+        long[][] originals = new long[built.length][];
+        int total = 0;
+        for (int i = 0; i < built.length; i++) {
+            originals[i] = built[i].cellBlas;
+            total += originals[i].length;
+        }
+        long[] handles = new long[total];
+        int k = 0;
+        for (long[] cells : originals) for (long blas : cells) handles[k++] = blas;
+        compaction.query(cb, handles, (copyCb, sizes) -> {
+            boolean copied = false;
+            int base = 0;
+            for (int i = 0; i < built.length; i++) {
+                Model m = built[i];
+                int cells = originals[i].length, first = base;
+                base += cells;
+                if (m.freed || m.cellBlas != originals[i]) continue; // gone, or compacted already
+                long bytes = 0;
+                boolean known = true;
+                for (int c = 0; c < cells; c++) {
+                    known &= sizes[first + c] > 0;
+                    bytes += RtScene.align(sizes[first + c], 256);
+                }
+                if (!known || bytes > m.storage.size() * 9 / 10) continue; // too little to gain
+                RayTracing.Buffer storage = rt.createBuffer(bytes, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false);
+                long[] blases = new long[cells], addresses = new long[cells];
+                long offset = 0;
+                for (int c = 0; c < cells; c++) {
+                    long size = sizes[first + c];
+                    blases[c] = compaction.copyCompacted(copyCb, m.cellBlas[c], storage, offset, size);
+                    try (MemoryStack stack = MemoryStack.stackPush()) {
+                        addresses[c] = scene.asAddress(stack, blases[c]);
+                    }
+                    offset += RtScene.align(size, 256);
+                }
+                long[] oldBlases = m.cellBlas;
+                RayTracing.Buffer oldStorage = m.storage;
+                // (last frame's TLAS still points at them: gone once this frame is done)
+                rt.retire(() -> {
+                    for (long blas : oldBlases) vkDestroyAccelerationStructureKHR(rt.vk, blas, null);
+                    rt.destroyBuffer(oldStorage);
+                });
+                gpuBytes += storage.size() - oldStorage.size();
+                compaction.savedBytesSinceLog += oldStorage.size() - storage.size();
+                compaction.compactedSinceLog += cells;
+                m.cellBlas = blases;
+                m.cellBlasAddress = addresses;
+                m.storage = storage;
+                copied = true;
+            }
+            return copied;
+        });
     }
 
     private boolean inZone(DhCapture.Mesh mesh) {
@@ -287,7 +355,8 @@ final class RtDh {
                 gpuBytes / (1024 * 1024), builtSinceLog, DhCapture.meshCount(), DhCapture.capturedBytes() / (1024 * 1024),
                 lastNoCapture, lastTooWide, lastBeyondRange, lastAwaitingBuild - lastStandIns);
         builtSinceLog = 0;
-        return s;
+        String compacted = compaction.takeStats();
+        return compacted != null ? s + ", " + compacted : s;
     }
 
     long gpuBytes() {
@@ -295,6 +364,8 @@ final class RtDh {
     }
 
     private void freeAll() {
+        compaction.cancelAll();
+        builtThisFrame.clear();
         for (Model m : models.values()) free(m);
         for (Model m : orphans) free(m);
         models.clear();
@@ -373,7 +444,8 @@ final class RtDh {
                 int quads = mesh.quads;
                 long vb = input.mapped() + offset, vbAddress = input.address() + offset;
                 long ta = CpuTimer.start();
-                RayTracing.Buffer records = rt.createBuffer((long) quads * RtScene.QUAD_RECORD_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+                // (in VRAM: shaders read it on every hit)
+                RayTracing.Buffer records = rt.createDeviceBuffer((long) quads * RtScene.QUAD_RECORD_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
                 CpuTimer.add(CpuTimer.DH_ALLOC, ta);
                 long tc = CpuTimer.start();
                 Model m = new Model();
@@ -447,11 +519,10 @@ final class RtDh {
                         MemoryUtil.memPutInt(r + 32, MATERIAL_DH);
                     }
                     MemoryUtil.memCopy(sv, vb, vbBytes);
-                    MemoryUtil.memCopy(sr, records.mapped(), recBytes);
+                    rt.upload(cb, records, 0, sr, recBytes);
                 }
                 CpuTimer.add(CpuTimer.DH_COPY, tc);
                 offset += RtScene.align((long) quads * QUAD_VERTEX_BYTES, 256);
-                rt.flush(records);
                 if (!loggedFirst) {
                     loggedFirst = true;
                     Vec3 cam = Minecraft.getInstance().gameRenderer.mainCamera().position();
@@ -480,7 +551,7 @@ final class RtDh {
                     int u = n + c;
                     scene.setTriangles(geometries.get(u), vbAddress + (long) m.cellFirst[c] * QUAD_VERTEX_BYTES, m.cellQuads[c] * 4, true);
                     infos.get(u).sType$Default().type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
-                            .flags(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
+                            .flags(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR
                                     | (RayTracing.positionFetch ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR : 0))
                             .mode(VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR)
                             .pGeometries(VkAccelerationStructureGeometryKHR.create(geometries.get(u).address(), 1)).geometryCount(1);
@@ -511,6 +582,7 @@ final class RtDh {
                 CpuTimer.add(CpuTimer.DH_ALLOC, ta2);
                 n += m.cells;
                 models.put(key, m);
+                builtThisFrame.add(m);
                 m.section = mesh.section;
                 bySection.put(mesh.section, m); // (a stand-in it replaces is freed by next frame's clean-up)
                 gpuBytes += m.storage.size() + records.size();
@@ -549,6 +621,7 @@ final class RtDh {
     }
 
     private void free(Model m) {
+        m.freed = true;
         gpuBytes -= m.storage.size() + m.records.size();
         triangles -= m.quads * 2L;
         long[] blases = m.cellBlas;

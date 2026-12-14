@@ -959,7 +959,7 @@ final class RtGiPass {
             void main() {
                 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
                 if (p.x >= pc.region.x || p.y >= pc.region.y) return;
-                int mode = (pc.region.w >> 2) & 3; // 0: GI, 1: reflections, 2: light cache, 3: lit haze
+                const int mode = RT_MODE; // 0: GI, 1: reflections, 2: light cache, 3: lit haze (one pipeline per mode: the others' code drops out)
                 if (mode == 3) {
                     if (ru.hazeGrid.z == 0u) { hazeUpdate(p, (pc.region.w & 16) != 0, (pc.region.w & 32) != 0); return; }
                     if (p == pc.region.xy / 2 && ru.dbgProbe.xy != uvec2(0u)) gProbe = ru.dbgProbe.xy;
@@ -1367,7 +1367,7 @@ final class RtGiPass {
         this.mode = mode;
         this.reflection = mode == MODE_REFLECTIONS;
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            ByteBuffer spirv = compile(RayTracing.positionFetch);
+            ByteBuffer spirv = compile(RayTracing.positionFetch, mode);
             LongBuffer out = stack.mallocLong(1);
             RayTracing.check(vkCreateShaderModule(rt.vk, VkShaderModuleCreateInfo.calloc(stack).sType$Default().pCode(spirv), null, out), "vkCreateShaderModule");
             shaderModule = out.get(0);
@@ -1416,7 +1416,7 @@ final class RtGiPass {
                 (int) (reflection ? MAX_REFLECTION_DISTANCE : mode == MODE_LIT_HAZE ? LIT_HAZE_DISTANCE : MAX_DISTANCE));
     }
 
-    static ByteBuffer compile(boolean positionFetch) {
+    static ByteBuffer compile(boolean positionFetch, int mode) {
         long compiler = shaderc_compiler_initialize();
         long options = shaderc_compile_options_initialize();
         try {
@@ -1425,6 +1425,7 @@ final class RtGiPass {
             shaderc_compile_options_set_optimization_level(options, shaderc_optimization_level_performance);
             shaderc_compile_options_add_macro_definition(options, "TORCH_KELVIN", TORCH_KELVIN + ".0");
             if (positionFetch) shaderc_compile_options_add_macro_definition(options, "POSITION_FETCH", "1");
+            shaderc_compile_options_add_macro_definition(options, "RT_MODE", Integer.toString(mode));
             // (source from the heap: the String overload copies it onto LWJGL's 64 KiB thread stack, too small for it)
             ByteBuffer source = MemoryUtil.memUTF8(SHADER, false), name = MemoryUtil.memUTF8("rtbridge_rt_gi.comp"), entry = MemoryUtil.memUTF8("main");
             long result;

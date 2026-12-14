@@ -252,6 +252,7 @@ final class RtScene {
 
     RtScene(RayTracing rt) {
         this.rt = rt;
+        this.compaction = new BlasCompaction(rt);
         this.physics = new RtPhysics(rt, this);
         this.dh = new RtDh(rt, this);
     }
@@ -550,6 +551,7 @@ final class RtScene {
         pending.clear();
         for (Section s : sections.values()) retireSection(s);
         sections.clear();
+        compaction.cancelAll();
         SkyGlow.clear();
         columns.clear();
         parkedUntil.clear();
@@ -588,6 +590,7 @@ final class RtScene {
         updateOrigin();
         long t = CpuTimer.start();
         expireParked();
+        compaction.run(cb);
         buildPendingSections(cb);
         CpuTimer.add(CpuTimer.SCENE_SECTIONS, t);
         GpuProfiler.mark("  RT scene: entity BLAS");
@@ -600,6 +603,7 @@ final class RtScene {
         CpuTimer.add(CpuTimer.SCENE_PHYSICS, t);
         GpuProfiler.mark("  RT scene: Distant Horizons");
         dh.frame(cb, originX, originY, originZ);
+        rt.finishUploads(cb); // (records of sections / Distant Horizons built this frame -> the RT passes)
         GpuProfiler.mark("  RT scene: TLAS");
         t = CpuTimer.start();
         buildTlas(cb);
@@ -754,7 +758,8 @@ final class RtScene {
             long[] scratchOffsets = new long[2 * n];
             long scratchTotal = 0;
             int builds = 0;
-            int flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
+            // (compactable: a section's BLAS is copied into a smaller buffer once its compacted size is known)
+            int flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR
                     | (RayTracing.positionFetch ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR : 0);
 
             long[] micromaps = new long[n];
@@ -784,12 +789,12 @@ final class RtScene {
                 s.partHashes = p.partHashes;
                 s.quadCount = quadCount;
                 long recordBytes = (long) quadCount * QUAD_RECORD_BYTES + OCCUPANCY_BYTES;
-                s.quads = rt.createBuffer(recordBytes + (long) p.emitterCount * RtEmitters.RECORD_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
-                MemoryUtil.memCopy(MemoryUtil.memAddress(p.quads), s.quads.mapped(), recordBytes);
+                // (in VRAM: shaders read it on every hit)
+                s.quads = rt.createDeviceBuffer(recordBytes + (long) p.emitterCount * RtEmitters.RECORD_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+                rt.upload(cb, s.quads, 0, MemoryUtil.memAddress(p.quads), recordBytes);
                 if (p.emitterCount > 0)
-                    MemoryUtil.memCopy(MemoryUtil.memAddress(p.emitters), s.quads.mapped() + recordBytes, (long) p.emitterCount * RtEmitters.RECORD_BYTES);
+                    rt.upload(cb, s.quads, recordBytes, MemoryUtil.memAddress(p.emitters), (long) p.emitterCount * RtEmitters.RECORD_BYTES);
                 s.emitterCount = p.emitterCount;
-                rt.flush(s.quads);
                 s.opaqueQuads = p.opaqueQuads;
                 s.occupancyOffset = (long) quadCount * QUAD_RECORD_BYTES;
 
@@ -847,9 +852,8 @@ final class RtScene {
                     long boxesOffset = inputOffset;
                     inputOffset += align((long) p.glowCount * 24, 256);
                     MemoryUtil.memCopy(MemoryUtil.memAddress(p.glowBoxes), input.mapped() + boxesOffset, (long) p.glowCount * 24);
-                    s.glowRecords = rt.createBuffer((long) p.glowCount * GLOW_RECORD_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
-                    MemoryUtil.memCopy(MemoryUtil.memAddress(p.glowRecords), s.glowRecords.mapped(), (long) p.glowCount * GLOW_RECORD_BYTES);
-                    rt.flush(s.glowRecords);
+                    s.glowRecords = rt.createDeviceBuffer((long) p.glowCount * GLOW_RECORD_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+                    rt.upload(cb, s.glowRecords, 0, MemoryUtil.memAddress(p.glowRecords), (long) p.glowCount * GLOW_RECORD_BYTES);
                     s.glowCount = p.glowCount;
 
                     VkAccelerationStructureGeometryKHR g = geometries.get(3 * i + 2);
@@ -898,6 +902,7 @@ final class RtScene {
             }
             builtSinceLog += n;
             tlasDirty = true;
+            builtBatch = built;
         } finally {
             geometries.free();
             infos.free();
@@ -906,11 +911,56 @@ final class RtScene {
             ommUsages.free();
             ommGeometries.free();
         }
-        // BLAS writes -> TLAS build reads
+        // BLAS writes -> TLAS build reads (and the compacted size query)
         memoryBarrier(cb, KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                 VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
                 KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                 VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+        if (builtBatch != null) {
+            queryCompactedSizes(cb, builtBatch);
+            builtBatch = null;
+        }
+    }
+
+    // ---- BLAS compaction ----------------------------------------------------------------------------------
+
+    /** Section BLAS compaction (see {@link BlasCompaction}; Distant Horizons has its own). */
+    private final BlasCompaction compaction;
+    private Section[] builtBatch;
+
+    /** After a build batch: its sections' BLASes are copied into their compacted size once the GPU is done with it. */
+    private void queryCompactedSizes(VkCommandBuffer cb, Section[] built) {
+        long[] handles = new long[built.length];
+        for (int i = 0; i < built.length; i++) handles[i] = built[i].blas;
+        compaction.query(cb, handles, (copyCb, sizes) -> {
+            boolean copied = false;
+            for (int i = 0; i < built.length; i++) {
+                Section s = built[i];
+                long size = sizes[i];
+                // replaced or removed since (that BLAS is retired already), or too little to gain
+                if (sections.get(key(s.x, s.y, s.z)) != s || s.blas != handles[i] || size <= 0 || size > s.storage.size() * 9 / 10) continue;
+                RayTracing.Buffer storage = rt.createBuffer(size, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false);
+                long blas = compaction.copyCompacted(copyCb, s.blas, storage, 0, size);
+                long oldBlas = s.blas;
+                RayTracing.Buffer oldStorage = s.storage;
+                // (last frame's TLAS still points at it: gone once this frame is done)
+                rt.retire(() -> {
+                    vkDestroyAccelerationStructureKHR(rt.vk, oldBlas, null);
+                    rt.destroyBuffer(oldStorage);
+                });
+                storageBytes += storage.size() - oldStorage.size();
+                compaction.savedBytesSinceLog += oldStorage.size() - storage.size();
+                compaction.compactedSinceLog++;
+                s.blas = blas;
+                s.storage = storage;
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    s.blasAddress = asAddress(stack, blas);
+                }
+                copied = true;
+            }
+            if (copied) tlasDirty = true; // new BLAS addresses
+            return copied;
+        });
     }
 
     /**
@@ -1264,6 +1314,9 @@ final class RtScene {
                     all > 0 ? 100 * ommMappedSinceLog / all : 0, all > 0 ? 100 * ommUnknownSinceLog / all : 0, rt.opacity.stats());
         }
         ommSectionsSinceLog = ommBuildsSinceLog = ommOpaqueSinceLog = ommMappedSinceLog = ommUnknownSinceLog = 0;
+        RTBridge.LOGGER.info("[RTBridge] Ray tracing memory: {}", rt.memoryStats());
+        String compacted = compaction.takeStats();
+        if (compacted != null) RTBridge.LOGGER.info("[RTBridge] BLAS compaction (sections), last {}s: {}", Math.round(seconds), compacted);
         if (changeReasons[1] + changeReasons[2] + changeReasons[3] + changeReasons[4] + changeReasons[5] + changeReasons[0] > 0)
             RTBridge.LOGGER.info("[RTBridge] Re-meshed sections, what changed: {} new, {} quad count, {} positions, {} texcoords, {} colours, {} materials; {} within 2 sections of the camera",
                     changeReasons[0], changeReasons[1], changeReasons[2], changeReasons[3], changeReasons[4], changeReasons[5], changeReasons[6]);
