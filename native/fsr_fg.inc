@@ -183,33 +183,7 @@ EXPORT int fsr_fg_frame(const uint64_t *handles, const int32_t *ints, const floa
         F.haveLast = true;
         if (!(dtMs > 0.f) || dtMs > 1000.f) dtMs = 16.7f;
 
-        // GPU timing (shared with the DLSS FG timer: only one of the two runs per frame)
-        bool timing = true;
-        if (!g_frame.fgTimingPool) {
-            VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-            qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            qci.queryCount = FrameState::TIMING_FRAMES * 2;
-            timing = vkCreateQueryPool(g_device, &qci, nullptr, &g_frame.fgTimingPool) == VK_SUCCESS;
-            if (g_frame.timestampPeriodNs == 0.f) {
-                VkPhysicalDeviceProperties props;
-                vkGetPhysicalDeviceProperties(g_physicalDevice, &props);
-                g_frame.timestampPeriodNs = props.limits.timestampPeriod;
-            }
-        }
-        const uint32_t slot = static_cast<uint32_t>(g_frame.fgTimingFrame % FrameState::TIMING_FRAMES);
-        if (timing) {
-            if (g_frame.fgTimingFrame >= FrameState::TIMING_FRAMES) {
-                uint64_t data[4] = {};
-                if (vkGetQueryPoolResults(g_device, g_frame.fgTimingPool, slot * 2, 2, sizeof(data), data, 2 * sizeof(uint64_t),
-                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) == VK_SUCCESS &&
-                    data[1] && data[3] && data[2] >= data[0]) {
-                    g_frame.fgTimingSumUs += (data[2] - data[0]) * g_frame.timestampPeriodNs / 1000.0;
-                    g_frame.fgTimingCount++;
-                }
-            }
-            vkCmdResetQueryPool(cb, g_frame.fgTimingPool, slot * 2, 2);
-            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, g_frame.fgTimingPool, slot * 2);
-        }
+        g_frame.fgTiming.begin(cb); // (shared with DLSS FG: only one of the two runs per frame)
         barrierBeforeDlss(cb);
 
         const FfxCommandList cmd = ffxGetCommandListVK(cb);
@@ -301,10 +275,7 @@ EXPORT int fsr_fg_frame(const uint64_t *handles, const int32_t *ints, const floa
         F.frameId++;
 
         barrierAfterDlss(cb);
-        if (timing) {
-            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, g_frame.fgTimingPool, slot * 2 + 1);
-            g_frame.fgTimingFrame++;
-        }
+        g_frame.fgTiming.end(cb);
         return created == 1 ? 2 : 1;
     });
 }

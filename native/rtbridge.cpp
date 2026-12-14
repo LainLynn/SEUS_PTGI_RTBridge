@@ -1,6 +1,6 @@
-// Thin C ABI over the NVIDIA NGX (DLSS) SDK, called from Java via the FFM API.
-// Milestone 1: discovery + init + capability query.
-// Milestone 2: per-frame DLSS Super Resolution (dlss_evaluate_frame).
+// Thin C ABI over the NVIDIA NGX (DLSS) SDK, called from Java via the FFM API: discovery, init and capability
+// queries; per frame DLSS Super Resolution / Ray Reconstruction (dlss_evaluate_frame) and Frame Generation (DLSS or
+// AMD FSR, fsr_fg.inc) with its own present thread.
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -27,6 +27,7 @@
 #include <deque>
 #include <thread>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -81,14 +82,15 @@ std::wstring widen(const char *s) {
     }
     return out;
 #else
-    size_t len = std::mbstowcs(nullptr, s, 0);
-    if (len == static_cast<size_t>(-1)) {
-        // Fallback: byte-wise copy (paths are ASCII in practice).
-        while (*s) out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*s++)));
-        return out;
+    // UTF-8 -> UTF-32 (wchar_t) by hand: mbstowcs depends on the process locale, which may not be UTF-8.
+    const unsigned char *p = reinterpret_cast<const unsigned char *>(s);
+    while (*p) {
+        unsigned c = *p, extra = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+        unsigned cp = extra == 3 ? c & 0x07 : extra == 2 ? c & 0x0F : extra == 1 ? c & 0x1F : c;
+        ++p;
+        for (unsigned i = 0; i < extra && (*p & 0xC0) == 0x80; ++i) cp = (cp << 6) | (*p++ & 0x3F);
+        out.push_back(static_cast<wchar_t>(cp));
     }
-    out.resize(len);
-    std::mbstowcs(out.data(), s, len);
     return out;
 #endif
 }
@@ -334,48 +336,109 @@ EXPORT int dlss_query_caps(int *out) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Milestone 2: per-frame evaluation
+// Per-frame evaluation: Super Resolution / Ray Reconstruction
 // ---------------------------------------------------------------------------------------------
 namespace {
+
+// Average GPU time of a block of commands: timestamps in a ring of frames, each read back when its slot comes round
+// again (no waiting on the GPU).
+struct GpuTimer {
+    static constexpr uint32_t FRAMES = 8;
+    VkQueryPool pool = VK_NULL_HANDLE;
+    float periodNs = 0.f;
+    uint64_t frame = 0;
+    uint32_t slot = 0;
+    bool started = false;
+    double sumUs = 0.0;
+    uint32_t count = 0;
+
+    // Before the block: the result of the slot about to be reused, then the block's start time.
+    void begin(VkCommandBuffer cb) {
+        started = false;
+        if (!pool) {
+            VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qci.queryCount = FRAMES * 2;
+            if (vkCreateQueryPool(g_device, &qci, nullptr, &pool) != VK_SUCCESS) {
+                pool = VK_NULL_HANDLE;
+                return;
+            }
+            VkPhysicalDeviceProperties props;
+            vkGetPhysicalDeviceProperties(g_physicalDevice, &props);
+            periodNs = props.limits.timestampPeriod;
+        }
+        slot = static_cast<uint32_t>(frame % FRAMES);
+        if (frame >= FRAMES) {
+            uint64_t data[4] = {};
+            if (vkGetQueryPoolResults(g_device, pool, slot * 2, 2, sizeof(data), data, 2 * sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) == VK_SUCCESS &&
+                data[1] && data[3] && data[2] >= data[0]) {
+                sumUs += (data[2] - data[0]) * periodNs / 1000.0;
+                count++;
+            }
+        }
+        vkCmdResetQueryPool(cb, pool, slot * 2, 2);
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, pool, slot * 2);
+        started = true;
+    }
+
+    // After the block (skipped when it failed: that slot then reads as unavailable).
+    void end(VkCommandBuffer cb) {
+        if (!started) return;
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, pool, slot * 2 + 1);
+        frame++;
+        started = false;
+    }
+
+    // Average since the last call in microseconds (-1: no samples); starts a new average.
+    float take() {
+        if (count == 0) return -1.f;
+        float avg = static_cast<float>(sumUs / count);
+        sumUs = 0.0;
+        count = 0;
+        return avg;
+    }
+
+    void destroy() {
+        if (pool) vkDestroyQueryPool(g_device, pool, nullptr);
+        pool = VK_NULL_HANDLE;
+        frame = 0;
+        started = false;
+    }
+};
+
+// What a Super Resolution / Ray Reconstruction feature was created with (a change recreates it).
+struct FeatureKey {
+    unsigned renderW = 0, renderH = 0, outW = 0, outH = 0;
+    int quality = -1, flags = -1, preset = -1;
+    bool operator==(const FeatureKey &o) const {
+        return renderW == o.renderW && renderH == o.renderH && outW == o.outW && outH == o.outH && quality == o.quality &&
+               flags == o.flags && preset == o.preset;
+    }
+};
 
 struct FrameState {
     NVSDK_NGX_Parameter *params = nullptr;
     NVSDK_NGX_Handle *feature = nullptr;
-    unsigned featRenderW = 0, featRenderH = 0, featOutW = 0, featOutH = 0;
-    int featQuality = -1, featFlags = -1, featPreset = -1;
+    FeatureKey featKey;
 
     // Ray Reconstruction (DLSS-RR / "DLSSD") feature; only one of feature / rrFeature exists at a time.
     NVSDK_NGX_Handle *rrFeature = nullptr;
-    unsigned rrRenderW = 0, rrRenderH = 0, rrOutW = 0, rrOutH = 0;
-    int rrQuality = -1, rrFlags = -1, rrPreset = -1;
+    FeatureKey rrKey;
 
     // Frame Generation (DLSS-FG / "DLSSG"): independent of SR/RR, runs at the end of the frame.
-    VkQueryPool fgTimingPool = VK_NULL_HANDLE;
-    uint64_t fgTimingFrame = 0;
-    double fgTimingSumUs = 0.0;
-    uint32_t fgTimingCount = 0;
     NVSDK_NGX_Handle *fgFeature = nullptr;
     unsigned fgW = 0, fgH = 0, fgRenderW = 0, fgRenderH = 0;
     int fgFormat = -1;
 
-    VkImage outImage = VK_NULL_HANDLE;
-    VkDeviceMemory outMemory = VK_NULL_HANDLE;
-    VkImageView outView = VK_NULL_HANDLE;
-    VkFormat outFormat = VK_FORMAT_UNDEFINED;
-    unsigned outW = 0, outH = 0;
-    bool outNeedsTransition = false;
+    bool outNeedsTransition = false; // the DLSS output image (g_dlssOut) was (re)created
 
     VkImage depthViewImage = VK_NULL_HANDLE;
     VkFormat depthViewFormat = VK_FORMAT_UNDEFINED;
     VkImageView depthView = VK_NULL_HANDLE;
 
-    // GPU timing of the DLSS block (barrier .. last barrier), ring of frames to avoid waiting.
-    static constexpr uint32_t TIMING_FRAMES = 8;
-    VkQueryPool timingPool = VK_NULL_HANDLE;
-    float timestampPeriodNs = 0.f;
-    uint64_t timingFrame = 0;
-    double timingSumUs = 0.0;
-    uint32_t timingCount = 0;
+    GpuTimer timing;   // the DLSS block (barrier .. last barrier)
+    GpuTimer fgTiming; // Frame Generation, DLSS or FSR (only one of them runs per frame)
 };
 FrameState g_frame;
 
@@ -388,6 +451,7 @@ struct OwnedImage {
     unsigned w = 0, h = 0;
 };
 OwnedImage g_fgDepth, g_fgHudless, g_fgInterp;
+OwnedImage g_dlssOut; // what DLSS writes when the game's image lacks storage usage (then copied into it)
 
 void destroyOwned(OwnedImage &im) {
     if (im.view) vkDestroyImageView(g_device, im.view, nullptr);
@@ -448,48 +512,9 @@ void transitionToGeneral(VkCommandBuffer cb, VkImage image, VkImageAspectFlags a
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
 }
 
-void destroyTiming() {
-    if (g_frame.timingPool) vkDestroyQueryPool(g_device, g_frame.timingPool, nullptr);
-    g_frame.timingPool = VK_NULL_HANDLE;
-    g_frame.timingFrame = 0;
-}
-
-bool ensureTiming() {
-    if (g_frame.timingPool) return true;
-    VkPhysicalDeviceProperties props;
-    vkGetPhysicalDeviceProperties(g_physicalDevice, &props);
-    g_frame.timestampPeriodNs = props.limits.timestampPeriod;
-    VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-    qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    qci.queryCount = FrameState::TIMING_FRAMES * 2;
-    return vkCreateQueryPool(g_device, &qci, nullptr, &g_frame.timingPool) == VK_SUCCESS;
-}
-
-// Collect the result for the slot we are about to reuse (written TIMING_FRAMES frames ago).
-void collectTiming(uint32_t slot) {
-    if (g_frame.timingFrame < FrameState::TIMING_FRAMES) return;
-    uint64_t data[4] = {};
-    VkResult r = vkGetQueryPoolResults(g_device, g_frame.timingPool, slot * 2, 2, sizeof(data), data, 2 * sizeof(uint64_t),
-                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-    if (r == VK_SUCCESS && data[1] && data[3] && data[2] >= data[0]) {
-        g_frame.timingSumUs += (data[2] - data[0]) * g_frame.timestampPeriodNs / 1000.0;
-        g_frame.timingCount++;
-    }
-}
-
 int fail(const std::string &msg, int code = static_cast<int>(NVSDK_NGX_Result_Fail)) {
     g_lastError = msg;
     return code;
-}
-
-void destroyOutput() {
-    if (g_frame.outView) vkDestroyImageView(g_device, g_frame.outView, nullptr);
-    if (g_frame.outImage) vkDestroyImage(g_device, g_frame.outImage, nullptr);
-    if (g_frame.outMemory) vkFreeMemory(g_device, g_frame.outMemory, nullptr);
-    g_frame.outView = VK_NULL_HANDLE;
-    g_frame.outImage = VK_NULL_HANDLE;
-    g_frame.outMemory = VK_NULL_HANDLE;
-    g_frame.outW = g_frame.outH = 0;
 }
 
 void destroyDepthView() {
@@ -501,7 +526,7 @@ void destroyDepthView() {
 void releaseFeature() {
     if (g_frame.feature) NVSDK_NGX_VULKAN_ReleaseFeature(g_frame.feature);
     g_frame.feature = nullptr;
-    g_frame.featRenderW = g_frame.featRenderH = g_frame.featOutW = g_frame.featOutH = 0;
+    g_frame.featKey = FeatureKey{};
 }
 
 void releaseFGFeature() {
@@ -514,7 +539,7 @@ void releaseFGFeature() {
 void releaseRRFeature() {
     if (g_frame.rrFeature) NVSDK_NGX_VULKAN_ReleaseFeature(g_frame.rrFeature);
     g_frame.rrFeature = nullptr;
-    g_frame.rrRenderW = g_frame.rrRenderH = g_frame.rrOutW = g_frame.rrOutH = 0;
+    g_frame.rrKey = FeatureKey{};
 }
 
 void fgpStopLocked();
@@ -526,12 +551,10 @@ void releaseAllFrameResources() {
     releaseFeature();
     releaseRRFeature();
     releaseFGFeature();
-    destroyOutput();
+    destroyOwned(g_dlssOut);
     destroyDepthView();
-    destroyTiming();
-    if (g_frame.fgTimingPool) vkDestroyQueryPool(g_device, g_frame.fgTimingPool, nullptr);
-    g_frame.fgTimingPool = VK_NULL_HANDLE;
-    g_frame.fgTimingFrame = 0;
+    g_frame.timing.destroy();
+    g_frame.fgTiming.destroy();
     destroyOwned(g_fgDepth);
     destroyOwned(g_fgHudless);
     destroyOwned(g_fgInterp);
@@ -546,56 +569,15 @@ bool isDepthStencil(VkFormat f) {
 
 // The output image DLSS writes (game textures lack STORAGE usage). Same format as the copy destination.
 int ensureOutput(VkFormat format, unsigned w, unsigned h) {
-    if (g_frame.outImage && g_frame.outFormat == format && g_frame.outW == w && g_frame.outH == h) return 0;
-    safeWaitIdle();
-    destroyOutput();
-
+    if (g_dlssOut.image && g_dlssOut.format == format && g_dlssOut.w == w && g_dlssOut.h == h) return 0;
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(g_physicalDevice, format, &fp);
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
         return fail("output format " + std::to_string(format) + " does not support storage images");
-
-    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = format;
-    ici.extent = {w, h, 1};
-    ici.mipLevels = 1;
-    ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vkCreateImage(g_device, &ici, nullptr, &g_frame.outImage) != VK_SUCCESS) return fail("vkCreateImage(output) failed");
-
-    VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(g_device, g_frame.outImage, &req);
-    VkPhysicalDeviceMemoryProperties mp;
-    vkGetPhysicalDeviceMemoryProperties(g_physicalDevice, &mp);
-    uint32_t type = UINT32_MAX;
-    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
-        if ((req.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
-            type = i;
-            break;
-        }
-    }
-    if (type == UINT32_MAX) return fail("no device-local memory type for output image");
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = type;
-    if (vkAllocateMemory(g_device, &mai, nullptr, &g_frame.outMemory) != VK_SUCCESS) return fail("vkAllocateMemory(output) failed");
-    vkBindImageMemory(g_device, g_frame.outImage, g_frame.outMemory, 0);
-
-    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vci.image = g_frame.outImage;
-    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vci.format = format;
-    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(g_device, &vci, nullptr, &g_frame.outView) != VK_SUCCESS) return fail("vkCreateImageView(output) failed");
-
-    g_frame.outFormat = format;
-    g_frame.outW = w;
-    g_frame.outH = h;
-    g_frame.outNeedsTransition = true;
+    int c = ensureOwned(g_dlssOut, format, w, h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                        VK_IMAGE_ASPECT_COLOR_BIT);
+    if (c < 0) return fail("could not create the DLSS output image");
+    if (c == 1) g_frame.outNeedsTransition = true;
     return 0;
 }
 
@@ -627,15 +609,18 @@ void barrierBeforeDlss(VkCommandBuffer cb) {
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
-// After DLSS: its compute (or our copy) wrote the result; the next pass samples it, Iris may mip it.
+// After DLSS: its compute (or our copy) wrote the result; the next pass samples it, Iris may mip it. The depth tests
+// are in it too: after the Frame Generation depth copy, the HUD may draw into the depth we just read.
 void barrierAfterDlss(VkCommandBuffer cb) {
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
-                       VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                       VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
-                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                          0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
@@ -647,89 +632,77 @@ void fullBarrier(VkCommandBuffer cb) {
                          1, &mb, 0, nullptr, 0, nullptr);
 }
 
-int ensureFeature(VkCommandBuffer cb, unsigned renderW, unsigned renderH, unsigned outW, unsigned outH,
-                  int quality, int flags, int preset) {
-    if (!g_frame.params) {
-        NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_GetCapabilityParameters(&g_frame.params);
-        if (NVSDK_NGX_FAILED(r)) return fail("GetCapabilityParameters failed", static_cast<int>(r));
-    }
-    if (g_frame.feature && g_frame.featRenderW == renderW && g_frame.featRenderH == renderH &&
-        g_frame.featOutW == outW && g_frame.featOutH == outH && g_frame.featQuality == quality && g_frame.featFlags == flags &&
-        g_frame.featPreset == preset)
-        return 0;
+// The NGX parameter block all features share (0, or the NGX failure code).
+int ensureParams() {
+    if (g_frame.params) return 0;
+    NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_GetCapabilityParameters(&g_frame.params);
+    return NVSDK_NGX_FAILED(r) ? fail("GetCapabilityParameters failed", static_cast<int>(r)) : 0;
+}
+
+// Model preset hint (0 = NVIDIA's default for the mode), applied to every mode so it holds whichever is used.
+void setPresetHints(std::initializer_list<const char *> keys, int preset) {
+    for (const char *key : keys) NVSDK_NGX_Parameter_SetUI(g_frame.params, key, static_cast<unsigned int>(preset));
+}
+
+// Super Resolution. Returns 0 (kept), 1 (created this frame) or the NGX failure code.
+int ensureFeature(VkCommandBuffer cb, const FeatureKey &k) {
+    if (int e = ensureParams()) return e;
+    if (g_frame.feature && g_frame.featKey == k) return 0;
     if (g_frame.feature) {
         safeWaitIdle();
         releaseFeature();
     }
-    // Model preset hint (0 = NVIDIA's default for the mode). Applied to every mode so it holds whichever is used.
-    for (const char *key : {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
-                            NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
-                            NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality})
-        NVSDK_NGX_Parameter_SetUI(g_frame.params, key, static_cast<unsigned int>(preset));
+    setPresetHints({NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
+                    NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
+                    NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality},
+                   k.preset);
     NVSDK_NGX_DLSS_Create_Params cp{};
-    cp.Feature.InWidth = renderW;
-    cp.Feature.InHeight = renderH;
-    cp.Feature.InTargetWidth = outW;
-    cp.Feature.InTargetHeight = outH;
-    cp.Feature.InPerfQualityValue = static_cast<NVSDK_NGX_PerfQuality_Value>(quality);
-    cp.InFeatureCreateFlags = flags;
+    cp.Feature.InWidth = k.renderW;
+    cp.Feature.InHeight = k.renderH;
+    cp.Feature.InTargetWidth = k.outW;
+    cp.Feature.InTargetHeight = k.outH;
+    cp.Feature.InPerfQualityValue = static_cast<NVSDK_NGX_PerfQuality_Value>(k.quality);
+    cp.InFeatureCreateFlags = k.flags;
     NVSDK_NGX_Result r = NGX_VULKAN_CREATE_DLSS_EXT1(g_device, cb, 1, 1, &g_frame.feature, g_frame.params, &cp);
     if (NVSDK_NGX_FAILED(r)) {
         g_frame.feature = nullptr;
-        return fail("DLSS feature creation failed (render " + std::to_string(renderW) + "x" + std::to_string(renderH) +
-                    " -> " + std::to_string(outW) + "x" + std::to_string(outH) + ")", static_cast<int>(r));
+        return fail("DLSS feature creation failed (render " + std::to_string(k.renderW) + "x" + std::to_string(k.renderH) +
+                    " -> " + std::to_string(k.outW) + "x" + std::to_string(k.outH) + ")", static_cast<int>(r));
     }
-    g_frame.featRenderW = renderW;
-    g_frame.featRenderH = renderH;
-    g_frame.featOutW = outW;
-    g_frame.featOutH = outH;
-    g_frame.featQuality = quality;
-    g_frame.featFlags = flags;
-    g_frame.featPreset = preset;
-    return 1; // created this frame
+    g_frame.featKey = k;
+    return 1;
 }
 
-int ensureRRFeature(VkCommandBuffer cb, unsigned renderW, unsigned renderH, unsigned outW, unsigned outH,
-                    int quality, int flags, int preset) {
-    if (!g_frame.params) {
-        NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_GetCapabilityParameters(&g_frame.params);
-        if (NVSDK_NGX_FAILED(r)) return fail("GetCapabilityParameters failed", static_cast<int>(r));
-    }
-    if (g_frame.rrFeature && g_frame.rrRenderW == renderW && g_frame.rrRenderH == renderH && g_frame.rrOutW == outW &&
-        g_frame.rrOutH == outH && g_frame.rrQuality == quality && g_frame.rrFlags == flags && g_frame.rrPreset == preset)
-        return 0;
+// Ray Reconstruction (replaces Super Resolution). Same returns as ensureFeature.
+int ensureRRFeature(VkCommandBuffer cb, const FeatureKey &k) {
+    if (int e = ensureParams()) return e;
+    if (g_frame.rrFeature && g_frame.rrKey == k) return 0;
     safeWaitIdle();
     releaseRRFeature();
     releaseFeature(); // SR and RR are mutually exclusive
-    for (const char *key : {NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA,
-                            NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality,
-                            NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced,
-                            NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance,
-                            NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance,
-                            NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraQuality})
-        NVSDK_NGX_Parameter_SetUI(g_frame.params, key, static_cast<unsigned int>(preset));
+    setPresetHints({NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA,
+                    NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality,
+                    NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced,
+                    NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance,
+                    NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance,
+                    NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraQuality},
+                   k.preset);
     NVSDK_NGX_DLSSD_Create_Params cp{};
     cp.InDenoiseMode = NVSDK_NGX_DLSS_Denoise_Mode_DLUnified;
     cp.InRoughnessMode = NVSDK_NGX_DLSS_Roughness_Mode_Packed; // roughness in normals.w
     cp.InUseHWDepth = NVSDK_NGX_DLSS_Depth_Type_HW;
-    cp.InWidth = renderW;
-    cp.InHeight = renderH;
-    cp.InTargetWidth = outW;
-    cp.InTargetHeight = outH;
-    cp.InPerfQualityValue = static_cast<NVSDK_NGX_PerfQuality_Value>(quality);
-    cp.InFeatureCreateFlags = flags;
+    cp.InWidth = k.renderW;
+    cp.InHeight = k.renderH;
+    cp.InTargetWidth = k.outW;
+    cp.InTargetHeight = k.outH;
+    cp.InPerfQualityValue = static_cast<NVSDK_NGX_PerfQuality_Value>(k.quality);
+    cp.InFeatureCreateFlags = k.flags;
     NVSDK_NGX_Result r = NGX_VULKAN_CREATE_DLSSD_EXT1(g_device, cb, 1, 1, &g_frame.rrFeature, g_frame.params, &cp);
     if (NVSDK_NGX_FAILED(r)) {
         g_frame.rrFeature = nullptr;
         return fail("Ray Reconstruction feature creation failed", static_cast<int>(r));
     }
-    g_frame.rrRenderW = renderW;
-    g_frame.rrRenderH = renderH;
-    g_frame.rrOutW = outW;
-    g_frame.rrOutH = outH;
-    g_frame.rrQuality = quality;
-    g_frame.rrFlags = flags;
-    g_frame.rrPreset = preset;
+    g_frame.rrKey = k;
     return 1;
 }
 
@@ -777,42 +750,27 @@ EXPORT int dlss_evaluate_frame(const uint64_t *handles, const int32_t *ints, con
         }
         const bool direct = handles[9] != 0 && handles[10] != 0;
         if (!direct && ensureOutput(dstFmt, dstW, dstH) != 0) return static_cast<int>(NVSDK_NGX_Result_Fail);
-        const VkImage outImage = direct ? reinterpret_cast<VkImage>(handles[9]) : g_frame.outImage;
-        const VkImageView outView = direct ? reinterpret_cast<VkImageView>(handles[10]) : g_frame.outView;
+        const VkImage outImage = direct ? reinterpret_cast<VkImage>(handles[9]) : g_dlssOut.image;
+        const VkImageView outView = direct ? reinterpret_cast<VkImageView>(handles[10]) : g_dlssOut.view;
 
         const bool rr = ints[24] == 1;
+        const FeatureKey key{renderW, renderH, dstW, dstH, ints[17], ints[18], ints[19]};
         int created;
         if (rr) {
-            created = ensureRRFeature(cb, renderW, renderH, dstW, dstH, ints[17], ints[18], ints[19]);
+            created = ensureRRFeature(cb, key);
         } else {
             if (g_frame.rrFeature) {
                 safeWaitIdle();
                 releaseRRFeature();
             }
-            created = ensureFeature(cb, renderW, renderH, dstW, dstH, ints[17], ints[18], ints[19]);
+            created = ensureFeature(cb, key);
         }
         if (created != 0 && created != 1) return created; // NGX failure code
 
-        const bool timing = ensureTiming();
-        const uint32_t slot = static_cast<uint32_t>(g_frame.timingFrame % FrameState::TIMING_FRAMES);
-        if (timing) {
-            collectTiming(slot);
-            vkCmdResetQueryPool(cb, g_frame.timingPool, slot * 2, 2);
-            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, g_frame.timingPool, slot * 2);
-        }
-
+        g_frame.timing.begin(cb);
         barrierBeforeDlss(cb);
         if (!direct && g_frame.outNeedsTransition) {
-            VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            ib.srcAccessMask = 0;
-            ib.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            ib.image = g_frame.outImage;
-            ib.subresourceRange = colorRange();
-            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-                                 0, nullptr, 0, nullptr, 1, &ib);
+            transitionToGeneral(cb, g_dlssOut.image, VK_IMAGE_ASPECT_COLOR_BIT);
             g_frame.outNeedsTransition = false;
         }
 
@@ -862,29 +820,28 @@ EXPORT int dlss_evaluate_frame(const uint64_t *handles, const int32_t *ints, con
             NVSDK_NGX_Result rr_r = NGX_VULKAN_EVALUATE_DLSSD_EXT(cb, g_frame.rrFeature, g_frame.params, &rp);
             if (NVSDK_NGX_FAILED(rr_r)) return fail("Ray Reconstruction evaluate failed", static_cast<int>(rr_r));
         } else {
-        NVSDK_NGX_VK_DLSS_Eval_Params ep{};
-        ep.Feature.pInColor = &color;
-        ep.Feature.pInOutput = &out;
-        ep.pInDepth = &depth;
-        ep.pInMotionVectors = &mv;
-        ep.InJitterOffsetX = floats[0];
-        ep.InJitterOffsetY = floats[1];
-        ep.InMVScaleX = floats[2];
-        ep.InMVScaleY = floats[3];
-        ep.InRenderSubrectDimensions = {renderW, renderH};
-        ep.InColorSubrectBase = {baseX, baseY};
-        ep.InDepthSubrectBase = {baseX, baseY};
-        ep.InMVSubrectBase = {baseX, baseY};
-        if (hasBiasMask) {
-            ep.pInBiasCurrentColorMask = &biasMask;
-            ep.InBiasCurrentColorSubrectBase = {baseX, baseY};
-        }
-        ep.InReset = (ints[16] || created == 1) ? 1 : 0;
-        ep.InPreExposure = 1.0f;
-        ep.InExposureScale = 1.0f;
-
-        NVSDK_NGX_Result r = NGX_VULKAN_EVALUATE_DLSS_EXT(cb, g_frame.feature, g_frame.params, &ep);
-        if (NVSDK_NGX_FAILED(r)) return fail("DLSS evaluate failed", static_cast<int>(r));
+            NVSDK_NGX_VK_DLSS_Eval_Params ep{};
+            ep.Feature.pInColor = &color;
+            ep.Feature.pInOutput = &out;
+            ep.pInDepth = &depth;
+            ep.pInMotionVectors = &mv;
+            ep.InJitterOffsetX = floats[0];
+            ep.InJitterOffsetY = floats[1];
+            ep.InMVScaleX = floats[2];
+            ep.InMVScaleY = floats[3];
+            ep.InRenderSubrectDimensions = {renderW, renderH};
+            ep.InColorSubrectBase = {baseX, baseY};
+            ep.InDepthSubrectBase = {baseX, baseY};
+            ep.InMVSubrectBase = {baseX, baseY};
+            if (hasBiasMask) {
+                ep.pInBiasCurrentColorMask = &biasMask;
+                ep.InBiasCurrentColorSubrectBase = {baseX, baseY};
+            }
+            ep.InReset = (ints[16] || created == 1) ? 1 : 0;
+            ep.InPreExposure = 1.0f;
+            ep.InExposureScale = 1.0f;
+            NVSDK_NGX_Result r = NGX_VULKAN_EVALUATE_DLSS_EXT(cb, g_frame.feature, g_frame.params, &ep);
+            if (NVSDK_NGX_FAILED(r)) return fail("DLSS evaluate failed", static_cast<int>(r));
         }
 
         if (!direct) {
@@ -896,13 +853,10 @@ EXPORT int dlss_evaluate_frame(const uint64_t *handles, const int32_t *ints, con
             region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             region.extent = {dstW, dstH, 1};
-            vkCmdCopyImage(cb, g_frame.outImage, VK_IMAGE_LAYOUT_GENERAL, dstImage, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+            vkCmdCopyImage(cb, g_dlssOut.image, VK_IMAGE_LAYOUT_GENERAL, dstImage, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
         }
         barrierAfterDlss(cb);
-        if (timing) {
-            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, g_frame.timingPool, slot * 2 + 1);
-            g_frame.timingFrame++;
-        }
+        g_frame.timing.end(cb);
         return created == 1 ? 2 : static_cast<int>(NVSDK_NGX_Result_Success);
     });
 }
@@ -910,11 +864,7 @@ EXPORT int dlss_evaluate_frame(const uint64_t *handles, const int32_t *ints, con
 // Average GPU time (microseconds) of the DLSS block since the last call; -1 if no samples yet. Resets the average.
 EXPORT float dlss_read_gpu_time_us() {
     std::lock_guard<std::mutex> callLock(g_callMutex);
-    if (g_frame.timingCount == 0) return -1.f;
-    float avg = static_cast<float>(g_frame.timingSumUs / g_frame.timingCount);
-    g_frame.timingSumUs = 0.0;
-    g_frame.timingCount = 0;
-    return avg;
+    return g_frame.timing.take();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -938,8 +888,9 @@ EXPORT int dlss_query_fg_caps(int *out) {
     });
 }
 
-// Generates the frame between the previous and the current backbuffer into outInterp (STORAGE-capable,
-// backbuffer size/format). All images are expected in VK_IMAGE_LAYOUT_GENERAL.
+// DLSS Frame Generation (from dlss_fg_frame): the frame between the previous and the current backbuffer into outInterp
+// (STORAGE-capable, backbuffer size/format). All images are expected in VK_IMAGE_LAYOUT_GENERAL. depthBaseZero: the depth
+// is our own render-size copy (base 0), the motion vectors keep their subrect base.
 // handles: [0] cmdBuffer [1] backbufferImage [2] backbufferView [3] depthImage [4] mvImage [5] mvView
 //          [6] outInterpImage [7] outInterpView [8] hudlessImage [9] hudlessView (0 = none)
 //          [10] outRealImage [11] outRealView (0 = none)
@@ -952,165 +903,153 @@ EXPORT int dlss_query_fg_caps(int *out) {
 //          [78] fovRadians [79] aspect [80] jitterX [81] jitterY [82] mvScaleX [83] mvScaleY
 // Returns 1 on success, 2 when the feature was (re)created this call.
 namespace {
-int fgEvaluateImpl(const uint64_t *handles, const int32_t *ints, const float *floats, bool depthBaseZero = false) {
-    {
-        if (!g_initialized) return fail("NGX not initialised", static_cast<int>(NVSDK_NGX_Result_FAIL_NotInitialized));
-        VkCommandBuffer cb = reinterpret_cast<VkCommandBuffer>(handles[0]);
-        const VkFormat bbFmt = static_cast<VkFormat>(ints[0]), depthFmt = static_cast<VkFormat>(ints[3]),
-                       mvFmt = static_cast<VkFormat>(ints[6]), outFmt = static_cast<VkFormat>(ints[9]);
-        const unsigned bbW = ints[1], bbH = ints[2], renderW = ints[11], renderH = ints[12];
-        const VkImage depthImage = reinterpret_cast<VkImage>(handles[3]);
-        // Our own depth copy already has a depth-only view; don't thrash the shared (DLSS) depth-view cache.
-        const bool ownDepth = g_fgDepth.image && depthImage == g_fgDepth.image;
-        if (!ownDepth && ensureDepthView(depthImage, depthFmt) != 0) return static_cast<int>(NVSDK_NGX_Result_Fail);
-        const VkImageView depthView = ownDepth ? g_fgDepth.view : g_frame.depthView;
+int fgEvaluateImpl(const uint64_t *handles, const int32_t *ints, const float *floats, bool depthBaseZero) {
+    if (!g_initialized) return fail("NGX not initialised", static_cast<int>(NVSDK_NGX_Result_FAIL_NotInitialized));
+    VkCommandBuffer cb = reinterpret_cast<VkCommandBuffer>(handles[0]);
+    const VkFormat bbFmt = static_cast<VkFormat>(ints[0]), depthFmt = static_cast<VkFormat>(ints[3]),
+                   mvFmt = static_cast<VkFormat>(ints[6]), outFmt = static_cast<VkFormat>(ints[9]);
+    const unsigned bbW = ints[1], bbH = ints[2], renderW = ints[11], renderH = ints[12];
+    const VkImage depthImage = reinterpret_cast<VkImage>(handles[3]);
+    // Our own depth copy already has a depth-only view; don't thrash the shared (DLSS) depth-view cache.
+    const bool ownDepth = g_fgDepth.image && depthImage == g_fgDepth.image;
+    if (!ownDepth && ensureDepthView(depthImage, depthFmt) != 0) return static_cast<int>(NVSDK_NGX_Result_Fail);
+    const VkImageView depthView = ownDepth ? g_fgDepth.view : g_frame.depthView;
 
-        if (!g_frame.params) {
-            NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_GetCapabilityParameters(&g_frame.params);
-            if (NVSDK_NGX_FAILED(r)) return fail("GetCapabilityParameters failed", static_cast<int>(r));
+    if (int e = ensureParams()) return e;
+    int created = 0;
+    if (!g_frame.fgFeature || g_frame.fgW != bbW || g_frame.fgH != bbH || g_frame.fgFormat != ints[0] ||
+        g_frame.fgRenderW != renderW || g_frame.fgRenderH != renderH) {
+        if (g_frame.fgFeature) {
+            safeWaitIdle();
+            releaseFGFeature();
         }
-        int created = 0;
-        if (!g_frame.fgFeature || g_frame.fgW != bbW || g_frame.fgH != bbH || g_frame.fgFormat != ints[0] ||
-            g_frame.fgRenderW != renderW || g_frame.fgRenderH != renderH) {
-            if (g_frame.fgFeature) {
-                safeWaitIdle();
-                releaseFGFeature();
-            }
-            NVSDK_NGX_DLSSG_Create_Params cp{};
-            cp.Width = bbW;
-            cp.Height = bbH;
-            cp.NativeBackbufferFormat = static_cast<unsigned int>(bbFmt);
-            cp.RenderWidth = renderW;
-            cp.RenderHeight = renderH;
-            cp.DynamicResolutionScaling = false;
-            NVSDK_NGX_Result r = NGX_VK_CREATE_DLSSG(cb, 1, 1, &g_frame.fgFeature, g_frame.params, &cp);
-            if (NVSDK_NGX_FAILED(r)) {
-                g_frame.fgFeature = nullptr;
-                return fail("Frame Generation feature creation failed", static_cast<int>(r));
-            }
-            g_frame.fgW = bbW;
-            g_frame.fgH = bbH;
-            g_frame.fgFormat = ints[0];
-            g_frame.fgRenderW = renderW;
-            g_frame.fgRenderH = renderH;
-            created = 1;
+        NVSDK_NGX_DLSSG_Create_Params cp{};
+        cp.Width = bbW;
+        cp.Height = bbH;
+        cp.NativeBackbufferFormat = static_cast<unsigned int>(bbFmt);
+        cp.RenderWidth = renderW;
+        cp.RenderHeight = renderH;
+        cp.DynamicResolutionScaling = false;
+        NVSDK_NGX_Result r = NGX_VK_CREATE_DLSSG(cb, 1, 1, &g_frame.fgFeature, g_frame.params, &cp);
+        if (NVSDK_NGX_FAILED(r)) {
+            g_frame.fgFeature = nullptr;
+            return fail("Frame Generation feature creation failed", static_cast<int>(r));
         }
-
-        auto view = [&](int hi, VkFormat fmt, unsigned w, unsigned h, bool rw) {
-            return NVSDK_NGX_Create_ImageView_Resource_VK(reinterpret_cast<VkImageView>(handles[hi + 1]),
-                                                          reinterpret_cast<VkImage>(handles[hi]), colorRange(), fmt, w, h, rw);
-        };
-        NVSDK_NGX_Resource_VK backbuffer = view(1, bbFmt, bbW, bbH, false);
-        NVSDK_NGX_Resource_VK depth = NVSDK_NGX_Create_ImageView_Resource_VK(
-            depthView, depthImage, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}, depthFmt, ints[4], ints[5], false);
-        NVSDK_NGX_Resource_VK mv = view(4, mvFmt, ints[7], ints[8], false);
-        NVSDK_NGX_Resource_VK outInterp = view(6, outFmt, bbW, bbH, true);
-        NVSDK_NGX_Resource_VK hudless{}, outReal{};
-        const bool hasHudless = handles[8] && handles[9], hasOutReal = handles[10] && handles[11];
-        if (hasHudless) hudless = view(8, static_cast<VkFormat>(ints[10]), bbW, bbH, false);
-        if (hasOutReal) outReal = view(10, static_cast<VkFormat>(ints[18]), bbW, bbH, true);
-
-        NVSDK_NGX_VK_DLSSG_Eval_Params ep{};
-        ep.pBackbuffer = &backbuffer;
-        ep.pDepth = &depth;
-        ep.pMVecs = &mv;
-        ep.pHudless = hasHudless ? &hudless : nullptr;
-        ep.pOutputInterpFrame = &outInterp;
-        ep.pOutputRealFrame = hasOutReal ? &outReal : nullptr;
-
-        NVSDK_NGX_DLSSG_Opt_Eval_Params op{};
-        std::memcpy(op.cameraViewToClip, floats + 0, sizeof(op.cameraViewToClip));
-        std::memcpy(op.clipToCameraView, floats + 16, sizeof(op.clipToCameraView));
-        std::memcpy(op.clipToPrevClip, floats + 32, sizeof(op.clipToPrevClip));
-        std::memcpy(op.prevClipToClip, floats + 48, sizeof(op.prevClipToClip));
-        for (int i = 0; i < 4; ++i)
-            for (int j = 0; j < 4; ++j) op.clipToLensClip[i][j] = i == j ? 1.f : 0.f;
-        std::memcpy(op.cameraPos, floats + 64, sizeof(op.cameraPos));
-        std::memcpy(op.cameraUp, floats + 67, sizeof(op.cameraUp));
-        std::memcpy(op.cameraRight, floats + 70, sizeof(op.cameraRight));
-        std::memcpy(op.cameraFwd, floats + 73, sizeof(op.cameraFwd));
-        op.cameraNear = floats[76];
-        op.cameraFar = floats[77];
-        op.cameraFOV = floats[78];
-        op.cameraAspectRatio = floats[79];
-        op.jitterOffset[0] = floats[80];
-        op.jitterOffset[1] = floats[81];
-        // floats[82..83] scale the motion vectors to render pixels (what DLSS-SR/RR and FSR take); DLSS-FG's mvecScale
-        // normalises them to [-1, 1] instead (Streamline: 1 / size for pixel motion vectors). The pixel scale made
-        // DLSS-FG's motion vectors render-width times too large.
-        op.mvecScale[0] = floats[82] / static_cast<float>(renderW);
-        op.mvecScale[1] = floats[83] / static_cast<float>(renderH);
-        op.colorBuffersHDR = ints[17] != 0;
-        op.depthInverted = ints[16] != 0;
-        op.cameraMotionIncluded = true;
-        // The value that marks an invalid (unwritten) motion vector. Left at 0 by op{}, every motionless pixel counted
-        // as invalid. Streamline's default: a value our motion vectors never take.
-        op.motionVectorsInvalidValue = std::numeric_limits<float>::max();
-        op.reset = ints[15] != 0 || created;
-        op.mvecsSubrectBase = {static_cast<unsigned>(ints[13]), static_cast<unsigned>(ints[14])};
-        op.mvecsSubrectSize = {renderW, renderH};
-        op.depthSubrectBase = depthBaseZero ? NVSDK_NGX_Coordinates{0, 0} : op.mvecsSubrectBase;
-        op.depthSubrectSize = op.mvecsSubrectSize;
-        op.backbufferSubrectSize = {bbW, bbH};
-        op.outputInterpSubrectSize = {bbW, bbH};
-        if (hasHudless) op.hudLessSubrectSize = {bbW, bbH};
-        if (hasOutReal) op.outputRealSubrectSize = {bbW, bbH};
-
-        barrierBeforeDlss(cb);
-        NVSDK_NGX_Result r = NGX_VK_EVALUATE_DLSSG(cb, g_frame.fgFeature, g_frame.params, &ep, &op);
-        if (NVSDK_NGX_FAILED(r)) return fail("Frame Generation evaluate failed", static_cast<int>(r));
-        barrierAfterDlss(cb);
-        return created ? 2 : static_cast<int>(NVSDK_NGX_Result_Success);
+        g_frame.fgW = bbW;
+        g_frame.fgH = bbH;
+        g_frame.fgFormat = ints[0];
+        g_frame.fgRenderW = renderW;
+        g_frame.fgRenderH = renderH;
+        created = 1;
     }
-}
-int fgEvaluateImplDepthBase(const uint64_t *handles, const int32_t *ints, const float *floats) {
-    return fgEvaluateImpl(handles, ints, floats, true);
+
+    auto view = [&](int hi, VkFormat fmt, unsigned w, unsigned h, bool rw) {
+        return NVSDK_NGX_Create_ImageView_Resource_VK(reinterpret_cast<VkImageView>(handles[hi + 1]),
+                                                      reinterpret_cast<VkImage>(handles[hi]), colorRange(), fmt, w, h, rw);
+    };
+    NVSDK_NGX_Resource_VK backbuffer = view(1, bbFmt, bbW, bbH, false);
+    NVSDK_NGX_Resource_VK depth = NVSDK_NGX_Create_ImageView_Resource_VK(
+        depthView, depthImage, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}, depthFmt, ints[4], ints[5], false);
+    NVSDK_NGX_Resource_VK mv = view(4, mvFmt, ints[7], ints[8], false);
+    NVSDK_NGX_Resource_VK outInterp = view(6, outFmt, bbW, bbH, true);
+    NVSDK_NGX_Resource_VK hudless{}, outReal{};
+    const bool hasHudless = handles[8] && handles[9], hasOutReal = handles[10] && handles[11];
+    if (hasHudless) hudless = view(8, static_cast<VkFormat>(ints[10]), bbW, bbH, false);
+    if (hasOutReal) outReal = view(10, static_cast<VkFormat>(ints[18]), bbW, bbH, true);
+
+    NVSDK_NGX_VK_DLSSG_Eval_Params ep{};
+    ep.pBackbuffer = &backbuffer;
+    ep.pDepth = &depth;
+    ep.pMVecs = &mv;
+    ep.pHudless = hasHudless ? &hudless : nullptr;
+    ep.pOutputInterpFrame = &outInterp;
+    ep.pOutputRealFrame = hasOutReal ? &outReal : nullptr;
+
+    NVSDK_NGX_DLSSG_Opt_Eval_Params op{};
+    std::memcpy(op.cameraViewToClip, floats + 0, sizeof(op.cameraViewToClip));
+    std::memcpy(op.clipToCameraView, floats + 16, sizeof(op.clipToCameraView));
+    std::memcpy(op.clipToPrevClip, floats + 32, sizeof(op.clipToPrevClip));
+    std::memcpy(op.prevClipToClip, floats + 48, sizeof(op.prevClipToClip));
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) op.clipToLensClip[i][j] = i == j ? 1.f : 0.f;
+    std::memcpy(op.cameraPos, floats + 64, sizeof(op.cameraPos));
+    std::memcpy(op.cameraUp, floats + 67, sizeof(op.cameraUp));
+    std::memcpy(op.cameraRight, floats + 70, sizeof(op.cameraRight));
+    std::memcpy(op.cameraFwd, floats + 73, sizeof(op.cameraFwd));
+    op.cameraNear = floats[76];
+    op.cameraFar = floats[77];
+    op.cameraFOV = floats[78];
+    op.cameraAspectRatio = floats[79];
+    op.jitterOffset[0] = floats[80];
+    op.jitterOffset[1] = floats[81];
+    // floats[82..83] scale the motion vectors to render pixels (what DLSS-SR/RR and FSR take); DLSS-FG's mvecScale
+    // normalises them to [-1, 1] instead (Streamline: 1 / size for pixel motion vectors). The pixel scale made
+    // DLSS-FG's motion vectors render-width times too large.
+    op.mvecScale[0] = floats[82] / static_cast<float>(renderW);
+    op.mvecScale[1] = floats[83] / static_cast<float>(renderH);
+    op.colorBuffersHDR = ints[17] != 0;
+    op.depthInverted = ints[16] != 0;
+    op.cameraMotionIncluded = true;
+    // The value that marks an invalid (unwritten) motion vector. Left at 0 by op{}, every motionless pixel counted
+    // as invalid. Streamline's default: a value our motion vectors never take.
+    op.motionVectorsInvalidValue = std::numeric_limits<float>::max();
+    op.reset = ints[15] != 0 || created;
+    op.mvecsSubrectBase = {static_cast<unsigned>(ints[13]), static_cast<unsigned>(ints[14])};
+    op.mvecsSubrectSize = {renderW, renderH};
+    op.depthSubrectBase = depthBaseZero ? NVSDK_NGX_Coordinates{0, 0} : op.mvecsSubrectBase;
+    op.depthSubrectSize = op.mvecsSubrectSize;
+    op.backbufferSubrectSize = {bbW, bbH};
+    op.outputInterpSubrectSize = {bbW, bbH};
+    if (hasHudless) op.hudLessSubrectSize = {bbW, bbH};
+    if (hasOutReal) op.outputRealSubrectSize = {bbW, bbH};
+
+    barrierBeforeDlss(cb);
+    NVSDK_NGX_Result r = NGX_VK_EVALUATE_DLSSG(cb, g_frame.fgFeature, g_frame.params, &ep, &op);
+    if (NVSDK_NGX_FAILED(r)) return fail("Frame Generation evaluate failed", static_cast<int>(r));
+    barrierAfterDlss(cb);
+    return created ? 2 : static_cast<int>(NVSDK_NGX_Result_Success);
 }
 } // namespace
 
-EXPORT int dlss_fg_evaluate(const uint64_t *handles, const int32_t *ints, const float *floats) {
-    return onBigStack([&]() -> int { return fgEvaluateImpl(handles, ints, floats); });
-}
-
 // During the DLSS pass: copy the render-resolution depth region (Minecraft may reuse depth for the HUD).
+// (No NGX calls: runs on the caller's thread, only serialised with the other entry points.)
 EXPORT int dlss_fg_capture_depth(VkCommandBuffer cb, VkImage depthImage, int format, int renderW, int renderH, int baseX, int baseY) {
-    return onBigStack([&]() -> int {
-        if (!g_initialized) return static_cast<int>(NVSDK_NGX_Result_FAIL_NotInitialized);
-        const VkFormat fmt = static_cast<VkFormat>(format);
-        int c = ensureOwned(g_fgDepth, fmt, renderW, renderH,
-                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-                            VK_IMAGE_ASPECT_DEPTH_BIT);
-        if (c < 0) return fail("could not create FG depth copy");
-        if (c == 1) transitionToGeneral(cb, g_fgDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT);
-        barrierBeforeDlss(cb);
-        VkImageCopy region{};
-        region.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-        region.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-        region.srcOffset = {baseX, baseY, 0};
-        region.extent = {static_cast<unsigned>(renderW), static_cast<unsigned>(renderH), 1};
-        vkCmdCopyImage(cb, depthImage, VK_IMAGE_LAYOUT_GENERAL, g_fgDepth.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-        barrierAfterDlss(cb);
-        return static_cast<int>(NVSDK_NGX_Result_Success);
-    });
+    std::lock_guard<std::mutex> callLock(g_callMutex);
+    if (!g_initialized) return static_cast<int>(NVSDK_NGX_Result_FAIL_NotInitialized);
+    const VkFormat fmt = static_cast<VkFormat>(format);
+    int c = ensureOwned(g_fgDepth, fmt, renderW, renderH,
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                        VK_IMAGE_ASPECT_DEPTH_BIT);
+    if (c < 0) return fail("could not create FG depth copy");
+    if (c == 1) transitionToGeneral(cb, g_fgDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT);
+    barrierBeforeDlss(cb);
+    VkImageCopy region{};
+    region.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+    region.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+    region.srcOffset = {baseX, baseY, 0};
+    region.extent = {static_cast<unsigned>(renderW), static_cast<unsigned>(renderH), 1};
+    vkCmdCopyImage(cb, depthImage, VK_IMAGE_LAYOUT_GENERAL, g_fgDepth.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    barrierAfterDlss(cb);
+    return static_cast<int>(NVSDK_NGX_Result_Success);
 }
 
 // After the shader pack's final pass, before the HUD: keep a HUD-less copy of the frame.
+// (No NGX calls: runs on the caller's thread, only serialised with the other entry points.)
 EXPORT int dlss_fg_capture_hudless(VkCommandBuffer cb, VkImage src, int format, int w, int h) {
-    return onBigStack([&]() -> int {
-        if (!g_initialized) return static_cast<int>(NVSDK_NGX_Result_FAIL_NotInitialized);
-        int c = ensureOwned(g_fgHudless, static_cast<VkFormat>(format), w, h,
-                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                            VK_IMAGE_ASPECT_COLOR_BIT);
-        if (c < 0) return fail("could not create FG HUD-less copy");
-        if (c == 1) transitionToGeneral(cb, g_fgHudless.image, VK_IMAGE_ASPECT_COLOR_BIT);
-        barrierBeforeDlss(cb);
-        VkImageCopy region{};
-        region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.extent = {static_cast<unsigned>(w), static_cast<unsigned>(h), 1};
-        vkCmdCopyImage(cb, src, VK_IMAGE_LAYOUT_GENERAL, g_fgHudless.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-        barrierAfterDlss(cb);
-        return static_cast<int>(NVSDK_NGX_Result_Success);
-    });
+    std::lock_guard<std::mutex> callLock(g_callMutex);
+    if (!g_initialized) return static_cast<int>(NVSDK_NGX_Result_FAIL_NotInitialized);
+    int c = ensureOwned(g_fgHudless, static_cast<VkFormat>(format), w, h,
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        VK_IMAGE_ASPECT_COLOR_BIT);
+    if (c < 0) return fail("could not create FG HUD-less copy");
+    if (c == 1) transitionToGeneral(cb, g_fgHudless.image, VK_IMAGE_ASPECT_COLOR_BIT);
+    barrierBeforeDlss(cb);
+    VkImageCopy region{};
+    region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.extent = {static_cast<unsigned>(w), static_cast<unsigned>(h), 1};
+    vkCmdCopyImage(cb, src, VK_IMAGE_LAYOUT_GENERAL, g_fgHudless.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    barrierAfterDlss(cb);
+    return static_cast<int>(NVSDK_NGX_Result_Success);
 }
 
 // At the swapchain blit: generate the in-between frame from the previous and this backbuffer.
@@ -1120,7 +1059,7 @@ EXPORT int dlss_fg_capture_hudless(VkCommandBuffer cb, VkImage src, int format, 
 // ints:    [0] backbufferFmt [1] backbufferW [2] backbufferH [3] mvFmt [4] mvW [5] mvH [6] renderW [7] renderH
 //          [8] mvBaseX [9] mvBaseY [10] reset [11] depthInverted [12] show (copy generated frame over the backbuffer)
 //          [13] useHudless [14] depthFmt
-// floats:  as dlss_fg_evaluate (84 values)
+// floats:  as fgEvaluateImpl (84 values)
 EXPORT int dlss_fg_frame(const uint64_t *handles, const int32_t *ints, const float *floats) {
     return onBigStack([&]() -> int {
         if (!g_initialized) return static_cast<int>(NVSDK_NGX_Result_FAIL_NotInitialized);
@@ -1139,33 +1078,7 @@ EXPORT int dlss_fg_frame(const uint64_t *handles, const int32_t *ints, const flo
         const uint64_t outImage = external ? handles[5] : reinterpret_cast<uint64_t>(g_fgInterp.image);
         const uint64_t outView = external ? handles[6] : reinterpret_cast<uint64_t>(g_fgInterp.view);
 
-        // GPU timing of FG (+ optional copy)
-        bool timing = true;
-        if (!g_frame.fgTimingPool) {
-            VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-            qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            qci.queryCount = FrameState::TIMING_FRAMES * 2;
-            timing = vkCreateQueryPool(g_device, &qci, nullptr, &g_frame.fgTimingPool) == VK_SUCCESS;
-            if (g_frame.timestampPeriodNs == 0.f) {
-                VkPhysicalDeviceProperties props;
-                vkGetPhysicalDeviceProperties(g_physicalDevice, &props);
-                g_frame.timestampPeriodNs = props.limits.timestampPeriod;
-            }
-        }
-        const uint32_t slot = static_cast<uint32_t>(g_frame.fgTimingFrame % FrameState::TIMING_FRAMES);
-        if (timing) {
-            if (g_frame.fgTimingFrame >= FrameState::TIMING_FRAMES) {
-                uint64_t data[4] = {};
-                if (vkGetQueryPoolResults(g_device, g_frame.fgTimingPool, slot * 2, 2, sizeof(data), data, 2 * sizeof(uint64_t),
-                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) == VK_SUCCESS &&
-                    data[1] && data[3] && data[2] >= data[0]) {
-                    g_frame.fgTimingSumUs += (data[2] - data[0]) * g_frame.timestampPeriodNs / 1000.0;
-                    g_frame.fgTimingCount++;
-                }
-            }
-            vkCmdResetQueryPool(cb, g_frame.fgTimingPool, slot * 2, 2);
-            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, g_frame.fgTimingPool, slot * 2);
-        }
+        g_frame.fgTiming.begin(cb); // (FG + the optional copy)
 
         uint64_t h[12] = {handles[0], handles[1], handles[2], reinterpret_cast<uint64_t>(g_fgDepth.image), handles[3], handles[4],
                           outImage, outView,
@@ -1175,7 +1088,7 @@ EXPORT int dlss_fg_frame(const uint64_t *handles, const int32_t *ints, const flo
                           static_cast<int32_t>(g_fgDepth.h), ints[3], ints[4], ints[5], ints[0],
                           static_cast<int32_t>(g_fgHudless.format), ints[6], ints[7], ints[8], ints[9], ints[10], ints[11], 0, 0};
         // Depth was copied to its own render-size image (base 0); MVs keep their subrect base.
-        int r = fgEvaluateImplDepthBase(h, in, floats);
+        int r = fgEvaluateImpl(h, in, floats, true);
         if (r != 1 && r != 2) return r;
 
         if (ints[12] && !external) {
@@ -1190,10 +1103,7 @@ EXPORT int dlss_fg_frame(const uint64_t *handles, const int32_t *ints, const flo
                            VK_IMAGE_LAYOUT_GENERAL, 1, &region);
             barrierAfterDlss(cb);
         }
-        if (timing) {
-            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, g_frame.fgTimingPool, slot * 2 + 1);
-            g_frame.fgTimingFrame++;
-        }
+        g_frame.fgTiming.end(cb);
         return r;
     });
 }
@@ -1597,16 +1507,13 @@ EXPORT int dlss_fgp_take_error() {
 EXPORT void dlss_fgp_stats(uint64_t *out) {
     out[0] = g_fgp.presented.load();
     out[1] = g_fgp.skippedGen.load();
+    std::lock_guard<std::mutex> lock(g_fgp.m); // (intervalMs is updated by dlss_fgp_queue under it)
     out[2] = static_cast<uint64_t>(g_fgp.intervalMs * 1000.0);
 }
 
 EXPORT float dlss_read_fg_gpu_time_us() {
     std::lock_guard<std::mutex> callLock(g_callMutex);
-    if (g_frame.fgTimingCount == 0) return -1.f;
-    float avg = static_cast<float>(g_frame.fgTimingSumUs / g_frame.fgTimingCount);
-    g_frame.fgTimingSumUs = 0.0;
-    g_frame.fgTimingCount = 0;
-    return avg;
+    return g_frame.fgTiming.take();
 }
 
 // Copies the last error message into buf (NUL-terminated). Returns its length.

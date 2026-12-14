@@ -12,7 +12,6 @@ int dlss_instance_extensions(int, char *, int, int *);
 int dlss_device_extensions(VkInstance, VkPhysicalDevice, int, char *, int, int *);
 int dlss_init(VkInstance, VkPhysicalDevice, VkDevice);
 int dlss_query_fg_caps(int *);
-int dlss_fg_evaluate(const uint64_t *, const int32_t *, const float *);
 int dlss_last_error(char *, int);
 int dlss_fg_capture_depth(VkCommandBuffer, VkImage, int, int, int, int, int);
 int dlss_fg_capture_hudless(VkCommandBuffer, VkImage, int, int, int);
@@ -218,9 +217,6 @@ int main(int argc, char **argv) {
         }
         barrier(cb);
 
-        uint64_t h[12] = { (uint64_t)cb, (uint64_t)bb.img, (uint64_t)bb.view, (uint64_t)depth.img, (uint64_t)mv.img, (uint64_t)mv.view,
-                           (uint64_t)out.img, (uint64_t)out.view, (uint64_t)hud.img, (uint64_t)hud.view, 0, 0 };
-        int32_t in[19] = { bb.fmt, W, H, depth.fmt, W, H, mv.fmt, W, H, out.fmt, hud.fmt, RW, RH, 0, 0, frame == 0, 1, 0, 0 };
         int r;
         if (fsr) {
             dlss_fg_capture_depth(cb, depth.img, depth.fmt, RW, RH, 0, 0);
@@ -229,8 +225,8 @@ int main(int argc, char **argv) {
                                (uint64_t)out.img, (uint64_t)out.view };
             int32_t fi[15] = { bb.fmt, W, H, mv.fmt, W, H, RW, RH, 0, 0, frame == 0, 1, 0, 1, depth.fmt };
             r = fsr_fg_frame(fh, fi, m);
-        } else if (getenv("FRAMEPATH")) {
-            // In-game path: capture depth (render-size region) + HUD-less, then FG with "show" (copy over backbuffer).
+        } else {
+            // The game's path: capture depth (render-size region) + HUD-less, then FG with "show" (copy over backbuffer).
             dlss_fg_capture_depth(cb, depth.img, depth.fmt, RW, RH, 0, 0);
             dlss_fg_capture_hudless(cb, hud.img, hud.fmt, W, H);
             int ext = getenv("EXTERNAL") != NULL;
@@ -238,8 +234,6 @@ int main(int argc, char **argv) {
                                ext ? (uint64_t)out.img : 0, ext ? (uint64_t)out.view : 0 };
             int32_t fi[15] = { bb.fmt, W, H, mv.fmt, W, H, RW, RH, 0, 0, frame == 0, 1, ext ? 0 : 1 /* show */, 1, depth.fmt };
             r = dlss_fg_frame(fh, fi, m);
-        } else {
-            r = dlss_fg_evaluate(h, in, m);
         }
         char err[512] = ""; if (r != 1 && r != 2) dlss_last_error(err, sizeof err);
 
@@ -247,7 +241,7 @@ int main(int argc, char **argv) {
         VkBufferImageCopy bic = {0};
         bic.imageSubresource = (VkImageSubresourceLayers){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
         bic.imageOffset = (VkOffset3D){ move ? 0 : (int32_t)W / 2, (int32_t)H / 2, 0 }; bic.imageExtent = (VkExtent3D){ move ? W : 1, 1, 1 };
-        vkCmdCopyImageToBuffer(cb, (!fsr && getenv("FRAMEPATH") && !getenv("EXTERNAL")) ? bb.img : out.img, VK_IMAGE_LAYOUT_GENERAL, rb, 1, &bic);
+        vkCmdCopyImageToBuffer(cb, (!fsr && !getenv("EXTERNAL")) ? bb.img : out.img, VK_IMAGE_LAYOUT_GENERAL, rb, 1, &bic);
         vkEndCommandBuffer(cb);
         VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO }; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
         VkResult sr = vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE), wr = vkQueueWaitIdle(queue);
