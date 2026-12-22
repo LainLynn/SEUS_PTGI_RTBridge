@@ -3,6 +3,7 @@ package dev.rtbridge;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 
 /**
  * The light-emitting blocks of one section (glowstone, sea lanterns, shroomlights, lava, magma, lit redstone ore, lit
@@ -65,7 +66,7 @@ final class RtEmitters {
         if (x < 0 || y < 0 || z < 0 || x > 15 || y > 15 || z > 15) return;
         int key = x + z * 16 + y * 256;
         if (faces[key] == 0) {
-            if (count == order.length) order = java.util.Arrays.copyOf(order, count * 2);
+            if (count == order.length) order = Arrays.copyOf(order, count * 2);
             order[count++] = key;
             int uMin = 0x7FFF, vMin = 0x7FFF, uMax = 0, vMax = 0;
             for (int i = 0; i < 4; i++) {
@@ -101,7 +102,7 @@ final class RtEmitters {
         }
         // 4x4x4 cells: bounding box of the cell's emitters, the faces of all of them, the first one's look
         int[] first = new int[64], mask = new int[64], n = new int[64], lo = new int[64], hi = new int[64];
-        java.util.Arrays.fill(first, -1);
+        Arrays.fill(first, -1);
         int cells = 0;
         for (int i = 0; i < count; i++) {
             int key = order[i], x = key & 15, z = (key >> 4) & 15, y = key >> 8;

@@ -5,10 +5,13 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.device.GpuSurface;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
+import dev.rtbridge.CpuTimer;
+import dev.rtbridge.GpuProfiler;
 import dev.rtbridge.RTBridge;
+import dev.rtbridge.RayTracing;
+import dev.rtbridge.Reflex;
 import net.minecraft.client.Minecraft;
 import org.spongepowered.asm.mixin.Mixin;
-import dev.rtbridge.Reflex;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -36,16 +39,16 @@ abstract class MinecraftMixin {
     }
 
     @WrapOperation(method = "renderFrame(Z)V", at = @At(value = "INVOKE", target = "Lcom/mojang/renderpearl/api/commands/CommandEncoder;submit()V"))
-    private void rtBridge$submit(com.mojang.renderpearl.api.commands.CommandEncoder encoder, Operation<Void> original) {
+    private void rtBridge$submit(CommandEncoder encoder, Operation<Void> original) {
         original.call(encoder);
         Reflex.marker(Reflex.RENDERSUBMIT_END);
     }
 
     @WrapOperation(method = "renderFrame(Z)V", at = @At(value = "INVOKE", target = SURFACE + "acquireNextTexture()V"))
     private void rtBridge$acquire(GpuSurface surface, Operation<Void> original) {
-        long fgStart = dev.rtbridge.CpuTimer.start();
+        long fgStart = CpuTimer.start();
         boolean fgPresents = RTBridge.fgBeginFrame();
-        dev.rtbridge.CpuTimer.add(dev.rtbridge.CpuTimer.FG_FRAME_START, fgStart);
+        CpuTimer.add(CpuTimer.FG_FRAME_START, fgStart);
         if (fgPresents) return;
         original.call(surface);
     }
@@ -63,14 +66,14 @@ abstract class MinecraftMixin {
     @WrapOperation(method = "renderFrame(Z)V", at = @At(value = "INVOKE",
             target = SURFACE + "blitFromTexture(Lcom/mojang/renderpearl/api/commands/CommandEncoder;Lcom/mojang/renderpearl/api/textures/GpuTextureView;)V"))
     private void rtBridge$blit(GpuSurface surface, CommandEncoder encoder, GpuTextureView source, Operation<Void> original) {
-        dev.rtbridge.GpuProfiler.endFrame();
-        dev.rtbridge.CpuTimer.endFrame();
-        dev.rtbridge.RayTracing.endOfFrame();
+        GpuProfiler.endFrame();
+        CpuTimer.endFrame();
+        RayTracing.endOfFrame();
         source = RTBridge.hdrCompose(encoder, source); // HDR swapchain: the PQ encoded frame
         if (RTBridge.fgPresentingThisFrame()) {
-            long handoffStart = dev.rtbridge.CpuTimer.start();
+            long handoffStart = CpuTimer.start();
             RTBridge.fgHandoff(source);
-            dev.rtbridge.CpuTimer.add(dev.rtbridge.CpuTimer.FG_HANDOFF, handoffStart);
+            CpuTimer.add(CpuTimer.FG_HANDOFF, handoffStart);
             return;
         }
         RTBridge.fgSkipFrame();

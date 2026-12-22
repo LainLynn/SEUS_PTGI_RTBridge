@@ -13,6 +13,7 @@ import org.lwjgl.vulkan.VkAccelerationStructureCreateInfoKHR;
 import org.lwjgl.vulkan.VkAccelerationStructureGeometryKHR;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
+import java.nio.LongBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -570,7 +571,7 @@ final class RtDh {
                     try (MemoryStack cellStack = MemoryStack.stackPush()) {
                         VkAccelerationStructureCreateInfoKHR ci = VkAccelerationStructureCreateInfoKHR.calloc(cellStack).sType$Default()
                                 .buffer(m.storage.handle()).offset(asOffsets[c]).size(asSizes[c]).type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR);
-                        java.nio.LongBuffer out = cellStack.mallocLong(1);
+                        LongBuffer out = cellStack.mallocLong(1);
                         RayTracing.check(vkCreateAccelerationStructureKHR(rt.vk, ci, null, out), "vkCreateAccelerationStructureKHR");
                         m.cellBlas[c] = out.get(0);
                         m.cellBlasAddress[c] = scene.asAddress(cellStack, m.cellBlas[c]);

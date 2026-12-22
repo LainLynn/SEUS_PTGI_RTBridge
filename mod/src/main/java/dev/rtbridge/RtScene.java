@@ -15,6 +15,7 @@ import org.lwjgl.vulkan.*;
 import java.nio.ByteBuffer;
 import java.nio.LongBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 
@@ -56,6 +57,10 @@ final class RtScene {
     static final int MASK_TRIANGLES = 0x01, MASK_GLOW = 0x02, MASK_ENTITY = 0x04;
 
     private final RayTracing rt;
+
+    /** A small light source while a section is decoded: the middle of its quads, block id, colour, middle texcoord. */
+    private record GlowGroup(float x, float y, float z, int id, int colour, int mid) {
+    }
 
     private static final class Section {
         final int x, y, z;
@@ -310,7 +315,7 @@ final class RtScene {
         RtEmitters emitters = null;
         ByteBuffer glowBoxes = null, glowRecords = null;
         int glowCount = 0;
-        java.util.List<float[]> glowGroups = new ArrayList<>(); // light sources: mean quad centre, id, colour, mid texcoord
+        List<GlowGroup> glowGroups = new ArrayList<>();
         float groupX = 0, groupY = 0, groupZ = 0;
         int groupN = 0, groupId = 0, groupColour = 0, groupMid = 0;
 
@@ -349,7 +354,7 @@ final class RtScene {
                 if (groupN > 0 && (material != PackMaterials.GLOW_SOURCE || glowId != groupId
                         || Math.abs(cx / 4 - groupX / groupN) > 0.75f || Math.abs(cy / 4 - groupY / groupN) > 0.75f
                         || Math.abs(cz / 4 - groupZ / groupN) > 0.75f)) {
-                    glowGroups.add(new float[]{groupX / groupN, groupY / groupN, groupZ / groupN, Float.intBitsToFloat(groupId), Float.intBitsToFloat(groupColour), Float.intBitsToFloat(groupMid)});
+                    glowGroups.add(new GlowGroup(groupX / groupN, groupY / groupN, groupZ / groupN, groupId, groupColour, groupMid));
                     groupN = 0;
                 }
                 if (material == PackMaterials.GLOW_SOURCE) {
@@ -366,12 +371,12 @@ final class RtScene {
                 }
             }
             if (groupN > 0) {
-                glowGroups.add(new float[]{groupX / groupN, groupY / groupN, groupZ / groupN, Float.intBitsToFloat(groupId), Float.intBitsToFloat(groupColour), Float.intBitsToFloat(groupMid)});
+                glowGroups.add(new GlowGroup(groupX / groupN, groupY / groupN, groupZ / groupN, groupId, groupColour, groupMid));
                 groupN = 0;
             }
         }
-        for (float[] g : glowGroups) {
-            int bx = (int) Math.floor(g[0]), by = (int) Math.floor(g[1]), bz = (int) Math.floor(g[2]);
+        for (GlowGroup g : glowGroups) {
+            int bx = (int) Math.floor(g.x), by = (int) Math.floor(g.y), bz = (int) Math.floor(g.z);
             int boxKey = ((bx + 16) & 63) | ((by + 16) & 63) << 6 | ((bz + 16) & 63) << 12;
             if (bx >= 0 && by >= 0 && bz >= 0 && bx <= 15 && by <= 15 && bz <= 15) {
                 int bit = bx + bz * 16 + by * 256;
@@ -395,9 +400,9 @@ final class RtScene {
             MemoryUtil.memPutFloat(box + 16, by + 1);
             MemoryUtil.memPutFloat(box + 20, bz + 1);
             long r = MemoryUtil.memAddress(glowRecords) + (long) glowCount * GLOW_RECORD_BYTES;
-            MemoryUtil.memPutInt(r, Float.floatToRawIntBits(g[3]));
-            MemoryUtil.memPutInt(r + 4, Float.floatToRawIntBits(g[5]));
-            MemoryUtil.memPutInt(r + 8, Float.floatToRawIntBits(g[4]));
+            MemoryUtil.memPutInt(r, g.id);
+            MemoryUtil.memPutInt(r + 4, g.mid);
+            MemoryUtil.memPutInt(r + 8, g.colour);
             MemoryUtil.memPutInt(r + 12, boxKey); // box min corner, section-relative, +16 per axis, 6 bits each
             glowCount++;
         }
@@ -837,7 +842,7 @@ final class RtScene {
                         .pGeometries(VkAccelerationStructureGeometryKHR.create(geometries.get(3 * i).address(), geometryCount))
                         .geometryCount(geometryCount);
                 vkGetAccelerationStructureBuildSizesKHR(rt.vk, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, info,
-                        java.util.Arrays.copyOf(primitiveCounts, geometryCount), sizes);
+                        Arrays.copyOf(primitiveCounts, geometryCount), sizes);
                 s.storage = rt.createBuffer(sizes.accelerationStructureSize(), VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false);
                 s.blas = createAs(stack, s.storage, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR);
                 s.blasAddress = asAddress(stack, s.blas);
@@ -1320,7 +1325,7 @@ final class RtScene {
         if (changeReasons[1] + changeReasons[2] + changeReasons[3] + changeReasons[4] + changeReasons[5] + changeReasons[0] > 0)
             RTBridge.LOGGER.info("[RTBridge] Re-meshed sections, what changed: {} new, {} quad count, {} positions, {} texcoords, {} colours, {} materials; {} within 2 sections of the camera",
                     changeReasons[0], changeReasons[1], changeReasons[2], changeReasons[3], changeReasons[4], changeReasons[5], changeReasons[6]);
-        java.util.Arrays.fill(changeReasons, 0);
+        Arrays.fill(changeReasons, 0);
         entityRefitFrames = entityBuildFrames = 0;
     }
 

@@ -1,10 +1,16 @@
 package dev.rtbridge;
 
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+import com.mojang.renderpearl.api.textures.GpuTexture;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
 import net.fabricmc.loader.api.FabricLoader;
 import net.irisshaders.iris.pipeline.IrisPipelines;
 import net.irisshaders.iris.pipeline.programs.ShaderKey;
 import net.minecraft.client.renderer.oit.OitPipelineSet;
+
+import java.lang.reflect.Method;
 
 /**
  * Physics Mod (net.diebuddies) on the Vulkan Iris build.
@@ -28,25 +34,25 @@ public final class PhysicsModCompat {
         return PRESENT;
     }
 
-    private static com.mojang.renderpearl.api.textures.GpuTextureView foamPlaceholder;
+    private static GpuTextureView foamPlaceholder;
     private static boolean foamPlaceholderFailed;
 
     /**
      * 1x1x1 3D texture for the pack's physics_foam sampler on draws without Physics Mod's foam (Vulkan needs a 3D view
      * bound for a sampler3D). Made with Physics Mod's own 3D-texture helper, which its Vulkan texture mixins support.
      */
-    public static com.mojang.renderpearl.api.textures.GpuTextureView foamPlaceholder() {
+    public static GpuTextureView foamPlaceholder() {
         if (foamPlaceholder != null || foamPlaceholderFailed) return foamPlaceholder;
         try {
             Class<?> util = Class.forName("net.diebuddies.render.util.PhysicsRenderUtil");
             int usage3d = util.getField("USAGE_TEXTURE_3D").getInt(null);
-            java.lang.reflect.Method create = util.getMethod("createTexture3D", String.class, int.class,
-                    com.mojang.renderpearl.api.GpuFormat.class, int.class, int.class, int.class, int.class);
-            com.mojang.renderpearl.api.textures.GpuTexture texture = (com.mojang.renderpearl.api.textures.GpuTexture) create.invoke(null,
+            Method create = util.getMethod("createTexture3D", String.class, int.class,
+                    GpuFormat.class, int.class, int.class, int.class, int.class);
+            GpuTexture texture = (GpuTexture) create.invoke(null,
                     "RTBridge Physics Mod foam placeholder",
-                    com.mojang.renderpearl.api.textures.GpuTexture.USAGE_TEXTURE_BINDING | usage3d,
-                    com.mojang.renderpearl.api.GpuFormat.RGBA8_UNORM, 1, 1, 1, 1);
-            foamPlaceholder = com.mojang.blaze3d.systems.RenderSystem.getDevice().createTextureView(texture);
+                    GpuTexture.USAGE_TEXTURE_BINDING | usage3d,
+                    GpuFormat.RGBA8_UNORM, 1, 1, 1, 1);
+            foamPlaceholder = RenderSystem.getDevice().createTextureView(texture);
         } catch (Throwable t) {
             foamPlaceholderFailed = true;
             RTBridge.LOGGER.warn("[RTBridge] Physics Mod compat: could not create the foam placeholder texture ({})", t.toString());

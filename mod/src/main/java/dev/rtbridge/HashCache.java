@@ -1,6 +1,8 @@
 package dev.rtbridge;
 
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuBuffer;
+import net.irisshaders.iris.Iris;
+import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VkBufferCopy;
@@ -40,8 +42,8 @@ public final class HashCache {
 
     private static long packBuffer() {
         try {
-            if (net.irisshaders.iris.Iris.getPipelineManager().getPipelineNullable()
-                    instanceof net.irisshaders.iris.pipeline.IrisRenderingPipeline pipeline && pipeline.getStorageBuffers() != null) {
+            if (Iris.getPipelineManager().getPipelineNullable()
+                    instanceof IrisRenderingPipeline pipeline && pipeline.getStorageBuffers() != null) {
                 var ssbo = pipeline.getStorageBuffers().getBuffer(PACK_BUFFER);
                 if (ssbo != null && ssbo.getSize() >= BYTES && ssbo.buffer() instanceof VulkanGpuBuffer vb && !vb.isClosed()) return vb.vkBuffer();
             }

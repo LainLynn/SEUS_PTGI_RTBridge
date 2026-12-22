@@ -1,13 +1,16 @@
 package dev.rtbridge;
 
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
 import dev.rtbridge.mixin.VulkanCommandEncoderAccessor;
 import net.irisshaders.iris.targets.RenderTarget;
+import net.irisshaders.iris.targets.RenderTargets;
 import net.minecraft.client.Minecraft;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
@@ -15,9 +18,10 @@ import org.lwjgl.vulkan.*;
 
 import java.nio.ByteBuffer;
 import java.nio.LongBuffer;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 
-import static org.lwjgl.util.shaderc.Shaderc.*;
 import static org.lwjgl.vulkan.KHRPushDescriptor.VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
 import static org.lwjgl.vulkan.KHRPushDescriptor.vkCmdPushDescriptorSetKHR;
 import static org.lwjgl.vulkan.VK10.*;
@@ -112,7 +116,7 @@ public final class Hdr {
             }
             """;
 
-    private static com.mojang.renderpearl.backend.vulkan.VulkanDevice vulkanDevice;
+    private static VulkanDevice vulkanDevice;
     private static long vk;              // VkDevice handle the pipeline belongs to
     private static VkDevice device;
     private static long shaderModule, setLayout, pipelineLayout, pipeline, linearSampler;
@@ -149,7 +153,7 @@ public final class Hdr {
     }
 
     /** Device creation: remember the device and whether the HDR extensions are on. */
-    static void onDeviceCreated(com.mojang.renderpearl.backend.vulkan.VulkanDevice d) {
+    static void onDeviceCreated(VulkanDevice d) {
         vulkanDevice = d;
         colorspaceExtension = d.instance().getEnabledExtensions().contains(COLORSPACE_EXT);
         if (REQUESTED) RTBridge.LOGGER.info("[RTBridge] HDR requested: {} {}, {} {}", COLORSPACE_EXT,
@@ -207,7 +211,7 @@ public final class Hdr {
      * After each composite pass: the tone mapping has just written the HDR picture into colortex0 (composite15, or
      * composite16 with DLSS, where composite15 computes the bloom; without DLSS composite16 is FXAA, also colortex0).
      */
-    static void afterCompositePass(net.irisshaders.iris.targets.RenderTargets targets, List<GpuTextureView> outputs, String programName) {
+    static void afterCompositePass(RenderTargets targets, List<GpuTextureView> outputs, String programName) {
         if (!active() || outputs.isEmpty() || !("composite15".equals(programName) || "composite16".equals(programName))) return;
         if (DlssFrame.colortexIndexOf(targets, outputs.get(0)) != 0) return;
         if (outputs.get(0) instanceof VulkanGpuTextureView v) sceneView = v;
@@ -302,10 +306,10 @@ public final class Hdr {
         return ((VulkanGpuTextureView) viewOf(t)).vkImageView();
     }
 
-    private static final java.util.Map<GpuTexture, GpuTextureView> VIEWS = new java.util.IdentityHashMap<>();
+    private static final Map<GpuTexture, GpuTextureView> VIEWS = new IdentityHashMap<>();
 
     private static GpuTextureView viewOf(GpuTexture t) {
-        return VIEWS.computeIfAbsent(t, k -> com.mojang.blaze3d.systems.RenderSystem.getDevice().createTextureView(k));
+        return VIEWS.computeIfAbsent(t, k -> RenderSystem.getDevice().createTextureView(k));
     }
 
     private static void ensureTextures(int w, int h) {
@@ -316,7 +320,7 @@ public final class Hdr {
             if (v != null) v.close();
             t.close();
         }
-        var gpu = com.mojang.blaze3d.systems.RenderSystem.getDevice();
+        var gpu = RenderSystem.getDevice();
         int copyUsage = GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_TEXTURE_BINDING | RenderTarget.USAGE_STORAGE;
         int outUsage = GpuTexture.USAGE_COPY_SRC | GpuTexture.USAGE_TEXTURE_BINDING | RenderTarget.USAGE_STORAGE;
         finalCopy = gpu.createTexture("RTBridge HDR final copy", copyUsage, GpuFormat.RGBA8_UNORM, w, h, 1, 1);
@@ -351,7 +355,7 @@ public final class Hdr {
         if (pipeline != 0) return;
         device = dev;
         vk = dev.address();
-        ByteBuffer spirv = compile();
+        ByteBuffer spirv = GlslCompiler.compute(SHADER, "rtbridge_hdr.comp", "HDR shader");
         try (MemoryStack stack = MemoryStack.stackPush()) {
             LongBuffer o = stack.mallocLong(1);
             check(vkCreateShaderModule(dev, VkShaderModuleCreateInfo.calloc(stack).sType$Default().pCode(spirv), null, o), "vkCreateShaderModule");
@@ -381,29 +385,6 @@ public final class Hdr {
             linearSampler = o.get(0);
         } finally {
             MemoryUtil.memFree(spirv);
-        }
-    }
-
-    private static ByteBuffer compile() {
-        long compiler = shaderc_compiler_initialize();
-        long options = shaderc_compile_options_initialize();
-        try {
-            shaderc_compile_options_set_target_env(options, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
-            shaderc_compile_options_set_optimization_level(options, shaderc_optimization_level_performance);
-            long result = shaderc_compile_into_spv(compiler, SHADER, shaderc_compute_shader, "rtbridge_hdr.comp", "main", options);
-            try {
-                if (shaderc_result_get_compilation_status(result) != shaderc_compilation_status_success)
-                    throw new IllegalStateException("HDR shader: " + shaderc_result_get_error_message(result));
-                ByteBuffer bytes = shaderc_result_get_bytes(result);
-                ByteBuffer copy = MemoryUtil.memAlloc(bytes.remaining());
-                copy.put(bytes).flip();
-                return copy;
-            } finally {
-                shaderc_result_release(result);
-            }
-        } finally {
-            shaderc_compile_options_release(options);
-            shaderc_compiler_release(compiler);
         }
     }
 

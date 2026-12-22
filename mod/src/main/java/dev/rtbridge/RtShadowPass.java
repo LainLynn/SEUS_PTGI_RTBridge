@@ -14,16 +14,17 @@ import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
+import org.joml.Vector4f;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
-import org.lwjgl.util.vma.VmaAllocationCreateInfo;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.util.vma.VmaAllocationCreateInfo;
 import org.lwjgl.vulkan.*;
 
 import java.nio.ByteBuffer;
 import java.nio.LongBuffer;
 
-import static org.lwjgl.util.shaderc.Shaderc.*;
+import static dev.rtbridge.PushConstants.*;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 import static org.lwjgl.vulkan.VK10.*;
 import static org.lwjgl.util.vma.Vma.*;
@@ -260,9 +261,6 @@ final class RtShadowPass {
     private final RayTracing rt;
     private long shaderModule, descriptorSetLayout, pipelineLayout, pipeline, descriptorPool, nearestSampler;
 
-    private long depthImage, depthView;
-
-    private VulkanGpuTexture depthTexture;
     // rayTracing=shadows: the raw traced visibility, shown full screen after the final pass
     private long debugImage, debugAllocation, debugView;
     private int debugW, debugH, debugDrawW, debugDrawH;
@@ -280,12 +278,8 @@ final class RtShadowPass {
     RtShadowPass(RayTracing rt, boolean godrays) {
         this.rt = rt;
         this.godrays = godrays;
+        PushConstants.require(rt, PUSH_SIZE);
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            VkPhysicalDeviceProperties props = VkPhysicalDeviceProperties.calloc(stack);
-            vkGetPhysicalDeviceProperties(rt.vk.getPhysicalDevice(), props);
-            if (props.limits().maxPushConstantsSize() < PUSH_SIZE)
-                throw new IllegalStateException("push constant limit " + props.limits().maxPushConstantsSize() + " < " + PUSH_SIZE);
-
             ByteBuffer spirv = compile();
             LongBuffer out = stack.mallocLong(1);
             RayTracing.check(vkCreateShaderModule(rt.vk, VkShaderModuleCreateInfo.calloc(stack).sType$Default().pCode(spirv), null, out), "vkCreateShaderModule");
@@ -334,28 +328,7 @@ final class RtShadowPass {
     }
 
     private static ByteBuffer compile(String... defines) {
-        long compiler = shaderc_compiler_initialize();
-        long options = shaderc_compile_options_initialize();
-        try {
-            shaderc_compile_options_set_target_env(options, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
-            shaderc_compile_options_set_target_spirv(options, shaderc_spirv_version_1_5);
-            shaderc_compile_options_set_optimization_level(options, shaderc_optimization_level_performance);
-            for (int i = 0; i + 1 < defines.length; i += 2) shaderc_compile_options_add_macro_definition(options, defines[i], defines[i + 1]);
-            long result = shaderc_compile_into_spv(compiler, SHADER, shaderc_compute_shader, "rtbridge_rt_shadows.comp", "main", options);
-            try {
-                if (shaderc_result_get_compilation_status(result) != shaderc_compilation_status_success)
-                    throw new IllegalStateException("ray traced shadow shader: " + shaderc_result_get_error_message(result));
-                ByteBuffer bytes = shaderc_result_get_bytes(result);
-                ByteBuffer copy = MemoryUtil.memAlloc(bytes.remaining());
-                copy.put(bytes).flip();
-                return copy;
-            } finally {
-                shaderc_result_release(result);
-            }
-        } finally {
-            shaderc_compile_options_release(options);
-            shaderc_compiler_release(compiler);
-        }
+        return GlslCompiler.compute(SHADER, "rtbridge_rt_shadows.comp", "ray traced shadow shader", defines);
     }
 
     /**
@@ -375,7 +348,7 @@ final class RtShadowPass {
             return;
         }
         VulkanGpuTexture depthTex = (VulkanGpuTexture) depth;
-        ensureDepthView(depthTex);
+        long depthView = rt.depthView(depth);
         GpuTextureView atlasView = Minecraft.getInstance().getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView();
 
         int fullW = out.getWidth(0), fullH = out.getHeight(0);
@@ -446,21 +419,21 @@ final class RtShadowPass {
             float[] jitter = jitter(frame, dlssJitter);
 
             ByteBuffer pc = stack.malloc(PUSH_SIZE);
-            projectionInverse.get(0, pc);
-            viewInverse.get(64, pc);
-            pc.putFloat(128, (float) (cam.x - scene.originX())).putFloat(132, (float) (cam.y - scene.originY()))
-                    .putFloat(136, (float) (cam.z - scene.originZ())).putFloat(140, MAX_DISTANCE);
-            pc.putFloat(144, light.x).putFloat(148, light.y).putFloat(152, light.z).putFloat(156, (float) Math.tan(Math.toRadians(
+            projectionInverse.get(PROJECTION_INVERSE, pc);
+            viewInverse.get(VIEW_INVERSE, pc);
+            pc.putFloat(CAMERA_OFFSET, (float) (cam.x - scene.originX())).putFloat(CAMERA_OFFSET + 4, (float) (cam.y - scene.originY()))
+                    .putFloat(CAMERA_OFFSET + 8, (float) (cam.z - scene.originZ())).putFloat(CAMERA_OFFSET + 12, MAX_DISTANCE);
+            pc.putFloat(LIGHT, light.x).putFloat(LIGHT + 4, light.y).putFloat(LIGHT + 8, light.z).putFloat(LIGHT + 12, (float) Math.tan(Math.toRadians(
                     // god rays: a wider sun so shadow edges in the air are soft (a camera bob across a ridge's shadow
                     // edge otherwise flips the haze of the whole screen at once)
                     godrays ? Math.max(DlssConfig.instance().rtSunRadius, GODRAY_SUN_RADIUS) : DlssConfig.instance().rtSunRadius)));
-            pc.putFloat(160, (jitter[0] * 2f - 1f) / fullW).putFloat(164, (jitter[1] * 2f - 1f) / fullH)
-                    .putFloat(168, 1f / fullW).putFloat(172, 1f / fullH);
-            pc.putInt(176, renderW).putInt(180, renderH).putInt(184, frame).putInt(188, 1 | (glStyle ? 2 : 0) | (debug ? 4 : 0) | (godrays ? 8 : 0)
+            pc.putFloat(SCREEN, (jitter[0] * 2f - 1f) / fullW).putFloat(SCREEN + 4, (jitter[1] * 2f - 1f) / fullH)
+                    .putFloat(SCREEN + 8, 1f / fullW).putFloat(SCREEN + 12, 1f / fullH);
+            pc.putInt(REGION, renderW).putInt(REGION + 4, renderH).putInt(REGION + 8, frame).putInt(REGION + 12, 1 | (glStyle ? 2 : 0) | (debug ? 4 : 0) | (godrays ? 8 : 0)
                     | (!godrays && RayTracing.replacesShadowPass() ? 16 : 0));
             if (!loggedFirst && !godrays) RTBridge.LOGGER.info("[RTBridge] Ray traced shadows: projection is {} (light {})",
                     glStyle ? "OpenGL-style" : "reverse-Z", light);
-            pc.putLong(192, scene.sectionTableAddress()).putLong(200, 0L);
+            pc.putLong(SECTION_TABLE, scene.sectionTableAddress()).putLong(SECTION_TABLE + 8, 0L);
 
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, stack.longs(set), null);
@@ -485,8 +458,8 @@ final class RtShadowPass {
 
     /** True if depth grows with distance (OpenGL -1..1), false for reverse-Z (1 at the near plane, falling). */
     static boolean isGlStyle(Matrix4f projection) {
-        org.joml.Vector4f near = projection.transform(new org.joml.Vector4f(0, 0, -1, 1));
-        org.joml.Vector4f far = projection.transform(new org.joml.Vector4f(0, 0, -100, 1));
+        Vector4f near = projection.transform(new Vector4f(0, 0, -1, 1));
+        Vector4f far = projection.transform(new Vector4f(0, 0, -100, 1));
         return far.z / far.w > near.z / near.w;
     }
 
@@ -508,25 +481,6 @@ final class RtShadowPass {
             r += f * (i % base);
         }
         return (float) r;
-    }
-
-    private void ensureDepthView(VulkanGpuTexture depth) {
-        // (the texture object, not the VkImage handle: a recreated texture can reuse the handle value)
-        if (depthView != 0 && depthTexture == depth && !depth.isClosed()) return;
-        if (depthView != 0) {
-            long old = depthView;
-            rt.retire(() -> vkDestroyImageView(rt.vk, old, null));
-        }
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            VkImageViewCreateInfo vi = VkImageViewCreateInfo.calloc(stack).sType$Default().image(depth.vkImage())
-                    .viewType(VK_IMAGE_VIEW_TYPE_2D).format(VulkanConst.toVk(depth.getFormat()))
-                    .subresourceRange(r -> r.aspectMask(VK_IMAGE_ASPECT_DEPTH_BIT).levelCount(1).layerCount(1));
-            LongBuffer out = stack.mallocLong(1);
-            RayTracing.check(vkCreateImageView(rt.vk, vi, null, out), "vkCreateImageView(depth)");
-            depthView = out.get(0);
-            depthImage = depth.vkImage();
-            depthTexture = depth;
-        }
     }
 
     private void ensureDebugImage(int w, int h) {
@@ -595,7 +549,6 @@ final class RtShadowPass {
             vkDestroyImageView(rt.vk, debugView, null);
             vmaDestroyImage(rt.vma, debugImage, debugAllocation);
         }
-        if (depthView != 0) vkDestroyImageView(rt.vk, depthView, null);
         vkDestroySampler(rt.vk, nearestSampler, null);
         vkDestroyDescriptorPool(rt.vk, descriptorPool, null);
         vkDestroyPipeline(rt.vk, pipeline, null);

@@ -1,7 +1,10 @@
 package dev.rtbridge.mixin.iris;
 
 import com.google.common.collect.ImmutableList;
+import dev.rtbridge.HashCache;
+import dev.rtbridge.Hdr;
 import dev.rtbridge.PhysicsModCompat;
+import dev.rtbridge.RTBridge;
 import dev.rtbridge.RayTracing;
 import net.irisshaders.iris.gl.shader.StandardMacros;
 import net.irisshaders.iris.helpers.StringPair;
@@ -9,6 +12,8 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+import java.util.Locale;
 
 /**
  * Defines for the patched pack: RTBRIDGE_PHYSICS_MOD when Physics Mod is loaded (its water program only declares
@@ -23,7 +28,7 @@ abstract class StandardMacrosMixin {
         if (PhysicsModCompat.present()) defines.add(new StringPair("RTBRIDGE_PHYSICS_MOD", "1"));
         if (RayTracing.enabledForPack()) defines.add(new StringPair("RTBRIDGE_RT", "1"));
         // hash-grid light cache (HashCache; the pack's lib/HashCache.inc, bufferObject.7)
-        if (dev.rtbridge.HashCache.enabledForPack()) defines.add(new StringPair("RTBRIDGE_HASH_CACHE", "1"));
+        if (HashCache.enabledForPack()) defines.add(new StringPair("RTBRIDGE_HASH_CACHE", "1"));
         // rtbridgeHandReprojection is registered (MatrixUniformsMixin): the hand's motion vectors (HandMotion)
         defines.add(new StringPair("RTBRIDGE_HAND_MOTION", "1"));
         // RTBridge draws lightning (thin branching bolts, lightning program: emitted light) and registers rtbridgeLightning
@@ -36,12 +41,12 @@ abstract class StandardMacrosMixin {
         defines.add(new StringPair("RTBRIDGE_WEATHER", "1"));
         // rtbridgeAurora is registered: polar lights in cold biomes on some nights (dev.rtbridge.Aurora)
         defines.add(new StringPair("RTBRIDGE_AURORA", "1"));
-        float firefly = dev.rtbridge.RTBridge.fireflyClamp();
+        float firefly = RTBridge.fireflyClamp();
         if (RayTracing.enabledForPack() && firefly > 0f)
-            defines.add(new StringPair("RTBRIDGE_FIREFLY_CLAMP", String.format(java.util.Locale.ROOT, "%.3f", firefly)));
-        if (dev.rtbridge.Hdr.packHdr()) {
+            defines.add(new StringPair("RTBRIDGE_FIREFLY_CLAMP", String.format(Locale.ROOT, "%.3f", firefly)));
+        if (Hdr.packHdr()) {
             defines.add(new StringPair("RTBRIDGE_HDR", "1"));
-            defines.add(new StringPair("RTBRIDGE_HDR_RATIO", String.format(java.util.Locale.ROOT, "%.4f", dev.rtbridge.Hdr.ratio())));
+            defines.add(new StringPair("RTBRIDGE_HDR_RATIO", String.format(Locale.ROOT, "%.4f", Hdr.ratio())));
         }
         cir.setReturnValue(defines.build());
     }

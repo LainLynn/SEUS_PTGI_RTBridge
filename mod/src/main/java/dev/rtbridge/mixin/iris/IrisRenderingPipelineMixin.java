@@ -1,6 +1,7 @@
 package dev.rtbridge.mixin.iris;
 
 import dev.rtbridge.GpuProfiler;
+import dev.rtbridge.StarSky;
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -13,7 +14,7 @@ abstract class IrisRenderingPipelineMixin {
     @Inject(method = "beginLevelRendering", at = @At("HEAD"), require = 0)
     private void rtBridge$frameStart(CallbackInfo ci) {
         GpuProfiler.beginFrame();
-        dev.rtbridge.StarSky.beforeLevel(); // the night sky data for a newly loaded pack
+        StarSky.beforeLevel(); // the night sky data for a newly loaded pack
     }
 
     @Inject(method = "renderShadows", at = @At("HEAD"), require = 0)

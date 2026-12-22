@@ -11,6 +11,7 @@ import net.irisshaders.iris.targets.RenderTarget;
 import net.irisshaders.iris.targets.RenderTargets;
 import net.irisshaders.iris.uniforms.SystemTimeUniforms;
 
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -86,9 +87,9 @@ final class DlssFrame {
         int[] got = new int[expected.length];
         for (int i = 0; i < got.length; i++) got[i] = colortexIndexOf(targets, outputs.get(i));
         int[] want = expected.clone();
-        java.util.Arrays.sort(got);
-        java.util.Arrays.sort(want);
-        return java.util.Arrays.equals(got, want);
+        Arrays.sort(got);
+        Arrays.sort(want);
+        return Arrays.equals(got, want);
     }
 
     static boolean matches(RenderTargets targets, List<GpuTextureView> outputs, int[] expected) {

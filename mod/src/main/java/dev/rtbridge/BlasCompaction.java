@@ -1,6 +1,7 @@
 package dev.rtbridge;
 
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.VkAccelerationStructureCreateInfoKHR;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkCopyAccelerationStructureInfoKHR;
 import org.lwjgl.vulkan.VkQueryPoolCreateInfo;
@@ -96,7 +97,7 @@ final class BlasCompaction {
     long copyCompacted(VkCommandBuffer cb, long src, RayTracing.Buffer storage, long offset, long size) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             LongBuffer out = stack.mallocLong(1);
-            RayTracing.check(vkCreateAccelerationStructureKHR(rt.vk, org.lwjgl.vulkan.VkAccelerationStructureCreateInfoKHR.calloc(stack)
+            RayTracing.check(vkCreateAccelerationStructureKHR(rt.vk, VkAccelerationStructureCreateInfoKHR.calloc(stack)
                     .sType$Default().buffer(storage.handle()).offset(offset).size(size).type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR),
                     null, out), "vkCreateAccelerationStructureKHR");
             long blas = out.get(0);

@@ -3,6 +3,7 @@ package dev.rtbridge.mixin.iris;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
+import dev.rtbridge.GpuProfiler;
 import dev.rtbridge.RTBridge;
 import net.irisshaders.iris.gl.framebuffer.ViewportData;
 import net.irisshaders.iris.pipeline.CompositeRenderer;
@@ -28,9 +29,9 @@ abstract class CompositeRendererMixin {
     private void rtBridge$afterPassDraw(CompositeProgram program, List<GpuTextureView> outputs, ViewportData viewport,
                                         long gameTime, long frameCounter, Operation<Void> original) {
         String name = ((CompositeProgramAccessor) program).rtBridge$name();
-        dev.rtbridge.GpuProfiler.mark(name);
+        GpuProfiler.mark(name);
         original.call(program, outputs, viewport, gameTime, frameCounter);
-        dev.rtbridge.GpuProfiler.mark("after " + name);
+        GpuProfiler.mark("after " + name);
         RTBridge.afterCompositePass(renderTargets, outputs, name);
     }
 }

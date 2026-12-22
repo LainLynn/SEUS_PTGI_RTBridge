@@ -18,6 +18,8 @@ LIBS="$PRISM/libraries"
 JDK="$PRISM/java/java-runtime-epsilon/bin"
 SDK="$ROOT/third_party/DLSS"
 OUT="$ROOT/build"
+VERSION="$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$ROOT/mod/src/main/resources/fabric.mod.json" | head -1)"
+[ -n "$VERSION" ] || { echo "no version in fabric.mod.json" >&2; exit 1; }
 
 echo "== native"
 cmake -S "$ROOT/native" -B "$ROOT/native/build" -DCMAKE_BUILD_TYPE=Release >/dev/null
@@ -50,19 +52,13 @@ CP=$(printf '%s:' \
 "$JDK/javac" --release 25 -proc:none -Xlint:-options -cp "$CP" -d "$OUT/classes" \
   $(find "$ROOT/mod/src/main/java" -name '*.java')
 cp -r "$ROOT/mod/src/main/resources/." "$OUT/classes/"
-JAR="$OUT/rtbridge-1.3.0.jar"
+JAR="$OUT/rtbridge-$VERSION.jar"
 rm -f "$JAR"
 "$JDK/jar" --create --file "$JAR" -C "$OUT/classes" .
 echo "built $JAR"
 
 if [ "${1:-}" = "install" ]; then
   echo "== install -> $INSTANCE"
-  # Pre-rename installs (Iris DLSS): drop the old jar (both would load) and keep config, NGX files and logs.
-  rm -f "$INSTANCE"/mods/iris-dlss-*.jar
-  if [ -d "$INSTANCE/iris-dlss" ] && [ ! -e "$INSTANCE/rtbridge" ]; then
-    mv "$INSTANCE/iris-dlss" "$INSTANCE/rtbridge"
-    rm -f "$INSTANCE/rtbridge/libdlss_bridge.so"
-  fi
   mkdir -p "$INSTANCE/rtbridge/ngx"
   # Atomic replace (copy + rename): a running game keeps its already-open copies intact.
   atomic_install() { cp "$1" "$2.tmp" && mv -f "$2.tmp" "$2"; }

@@ -1,5 +1,6 @@
 package dev.rtbridge.mixin;
 
+import com.mojang.renderpearl.backend.vulkan.DestructionQueue;
 import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.spongepowered.asm.mixin.Mixin;
@@ -21,5 +22,5 @@ public interface VulkanCommandEncoderAccessor {
 
     /** Destroyed objects wait here until their frame's GPU work is done (a few submits). */
     @Accessor("destroyQueue")
-    com.mojang.renderpearl.backend.vulkan.DestructionQueue<?> rtBridge$destroyQueue();
+    DestructionQueue<?> rtBridge$destroyQueue();
 }

@@ -1,17 +1,31 @@
 package dev.rtbridge;
 
+import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.mojang.renderpearl.backend.vulkan.VulkanFeatureSets;
 import com.mojang.renderpearl.backend.vulkan.VulkanPhysicalDevice;
 import com.mojang.renderpearl.backend.vulkan.init.FeatureSet;
 import com.mojang.renderpearl.backend.vulkan.init.VulkanFeature;
+import com.mojang.renderpearl.backend.vulkan.init.VulkanPNextStruct;
+import it.unimi.dsi.fastutil.ints.Int2IntMap;
+import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import net.fabricmc.loader.api.FabricLoader;
+import net.irisshaders.iris.targets.RenderTarget;
 import net.irisshaders.iris.targets.RenderTargets;
+import org.lwjgl.PointerBuffer;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.VK10;
+import org.lwjgl.vulkan.VkExtensionProperties;
 import org.lwjgl.vulkan.VkPhysicalDevice;
+import org.lwjgl.vulkan.VkPhysicalDevicePresentIdFeaturesKHR;
+import org.lwjgl.vulkan.VkQueueFamilyProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.nio.ByteBuffer;
+import java.nio.IntBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashSet;
@@ -102,8 +116,8 @@ public final class RTBridge {
             // Reflex: VK_NV_low_latency2 needs present IDs.
             if (physicalDevice.hasDeviceExtension("VK_NV_low_latency2") && physicalDevice.hasDeviceExtension("VK_KHR_present_id")) {
                 try { // isolated: a failure here must not cost the DLSS extensions
-                    VulkanFeature presentId = new VulkanFeature(new com.mojang.renderpearl.backend.vulkan.init.VulkanPNextStruct(
-                            org.lwjgl.vulkan.VkPhysicalDevicePresentIdFeaturesKHR.class), "presentId");
+                    VulkanFeature presentId = new VulkanFeature(new VulkanPNextStruct(
+                            VkPhysicalDevicePresentIdFeaturesKHR.class), "presentId");
                     enable.add("VK_NV_low_latency2");
                     enable.add("VK_KHR_present_id");
                     features.add(presentId);
@@ -191,7 +205,7 @@ public final class RTBridge {
     }
 
     /** Hook from RenderTargetsMixin: give the DLSS result buffer storage usage at creation time. */
-    public static void onRenderTargetCreated(int index, net.irisshaders.iris.targets.RenderTarget target) {
+    public static void onRenderTargetCreated(int index, RenderTarget target) {
         if (!initialized || target == null) return;
         // colortex12 = DLSS result; 13-15 (+12) = ray traced GI hit data, written by the RT cores
         if (index != DlssFrame.RESULT_COLORTEX && !(index >= 13 && index <= 15 && RayTracing.requestedAtStartup())) return;
@@ -222,22 +236,22 @@ public final class RTBridge {
     }
 
     /** Hook (device creation): ask for one more queue in the graphics family for the present thread. */
-    public static it.unimi.dsi.fastutil.ints.Int2IntMap extendQueues(VulkanPhysicalDevice physicalDevice,
-                                                                   it.unimi.dsi.fastutil.ints.Int2IntMap queues) {
+    public static Int2IntMap extendQueues(VulkanPhysicalDevice physicalDevice,
+                                                                   Int2IntMap queues) {
         if (bridge() == null) return queues;
         try {
             int family = physicalDevice.graphicsQueueFamilyAndIndex().leftInt();
-            try (org.lwjgl.system.MemoryStack stack = org.lwjgl.system.MemoryStack.stackPush()) {
-                java.nio.IntBuffer count = stack.ints(0);
-                org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice.vkPhysicalDevice(), count, null);
-                org.lwjgl.vulkan.VkQueueFamilyProperties.Buffer props = org.lwjgl.vulkan.VkQueueFamilyProperties.calloc(count.get(0), stack);
-                org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice.vkPhysicalDevice(), count, props);
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                IntBuffer count = stack.ints(0);
+                VK10.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice.vkPhysicalDevice(), count, null);
+                VkQueueFamilyProperties.Buffer props = VkQueueFamilyProperties.calloc(count.get(0), stack);
+                VK10.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice.vkPhysicalDevice(), count, props);
                 int used = queues.get(family), max = props.get(family).queueCount();
                 if (used >= max) {
                     LOGGER.warn("[RTBridge] No spare queue in family {} ({} of {} used); Frame Generation present thread unavailable", family, used, max);
                     return queues;
                 }
-                it.unimi.dsi.fastutil.ints.Int2IntMap extended = new it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap(queues);
+                Int2IntMap extended = new Int2IntOpenHashMap(queues);
                 extended.put(family, used + 1);
                 presentQueueFamily = family;
                 presentQueueIndex = used;
@@ -286,25 +300,25 @@ public final class RTBridge {
     // ---- HDR output (Hdr) ----------------------------------------------------------------------------------------
 
     /** Instance creation: SDL's instance extensions, plus VK_EXT_swapchain_colorspace for HDR (if supported). */
-    public static org.lwjgl.PointerBuffer hdrInstanceExtensions(org.lwjgl.PointerBuffer sdl) {
+    public static PointerBuffer hdrInstanceExtensions(PointerBuffer sdl) {
         if (sdl == null || !Hdr.requested()) return sdl;
-        try (org.lwjgl.system.MemoryStack stack = org.lwjgl.system.MemoryStack.stackPush()) {
-            java.nio.IntBuffer n = stack.mallocInt(1);
-            org.lwjgl.vulkan.VK10.vkEnumerateInstanceExtensionProperties((java.nio.ByteBuffer) null, n, null);
-            org.lwjgl.vulkan.VkExtensionProperties.Buffer props = org.lwjgl.vulkan.VkExtensionProperties.malloc(n.get(0), stack);
-            org.lwjgl.vulkan.VK10.vkEnumerateInstanceExtensionProperties((java.nio.ByteBuffer) null, n, props);
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            IntBuffer n = stack.mallocInt(1);
+            VK10.vkEnumerateInstanceExtensionProperties((ByteBuffer) null, n, null);
+            VkExtensionProperties.Buffer props = VkExtensionProperties.malloc(n.get(0), stack);
+            VK10.vkEnumerateInstanceExtensionProperties((ByteBuffer) null, n, props);
             boolean supported = false;
-            for (org.lwjgl.vulkan.VkExtensionProperties p : props) if (Hdr.COLORSPACE_EXT.equals(p.extensionNameString())) supported = true;
+            for (VkExtensionProperties p : props) if (Hdr.COLORSPACE_EXT.equals(p.extensionNameString())) supported = true;
             if (!supported) {
                 LOGGER.warn("[RTBridge] HDR: the Vulkan instance does not support {}", Hdr.COLORSPACE_EXT);
                 return sdl;
             }
             int count = sdl.remaining();
-            for (int i = 0; i < count; i++) if (Hdr.COLORSPACE_EXT.equals(org.lwjgl.system.MemoryUtil.memUTF8(sdl.get(sdl.position() + i)))) return sdl;
+            for (int i = 0; i < count; i++) if (Hdr.COLORSPACE_EXT.equals(MemoryUtil.memUTF8(sdl.get(sdl.position() + i)))) return sdl;
             // kept for the instance's lifetime (Minecraft reads the names right away; a few bytes, allocated once)
-            org.lwjgl.PointerBuffer out = org.lwjgl.system.MemoryUtil.memAllocPointer(count + 1);
+            PointerBuffer out = MemoryUtil.memAllocPointer(count + 1);
             for (int i = 0; i < count; i++) out.put(i, sdl.get(sdl.position() + i));
-            out.put(count, org.lwjgl.system.MemoryUtil.memAddress(org.lwjgl.system.MemoryUtil.memUTF8(Hdr.COLORSPACE_EXT)));
+            out.put(count, MemoryUtil.memAddress(MemoryUtil.memUTF8(Hdr.COLORSPACE_EXT)));
             LOGGER.info("[RTBridge] HDR: enabling instance extension {}", Hdr.COLORSPACE_EXT);
             return out;
         } catch (Throwable t) {
@@ -330,7 +344,7 @@ public final class RTBridge {
     }
 
     /** Hook (Minecraft.renderFrame, the swapchain blit): with an HDR swapchain, the PQ encoded frame to blit instead. */
-    public static GpuTextureView hdrCompose(com.mojang.renderpearl.api.commands.CommandEncoder encoder, GpuTextureView source) {
+    public static GpuTextureView hdrCompose(CommandEncoder encoder, GpuTextureView source) {
         if (!Hdr.active()) return source;
         GpuTextureView out = Hdr.compose(encoder, source);
         FrameGen f = frameGen;

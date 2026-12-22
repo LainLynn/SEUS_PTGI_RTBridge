@@ -4,6 +4,7 @@ import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
+import net.irisshaders.iris.Iris;
 import net.irisshaders.iris.targets.RenderTarget;
 import net.irisshaders.iris.uniforms.CapturedRenderingState;
 import net.irisshaders.iris.uniforms.SystemTimeUniforms;
@@ -19,8 +20,9 @@ import org.lwjgl.vulkan.*;
 
 import java.nio.ByteBuffer;
 import java.nio.LongBuffer;
+import java.util.Arrays;
 
-import static org.lwjgl.util.shaderc.Shaderc.*;
+import static dev.rtbridge.PushConstants.*;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 import static org.lwjgl.vulkan.VK10.*;
 
@@ -38,6 +40,8 @@ import static org.lwjgl.vulkan.VK10.*;
  */
 final class RtRainPass {
     static final int[] PASS_OUTPUTS = RtShadowPass.GODRAY_PASS_OUTPUTS;
+    /** Push constant offsets after the matrices (the shader's Params): the rain parameters (writeParams), screen, region. */
+    private static final int RAIN_PARAMS = 128, RAIN_SCREEN = 224, RAIN_REGION = 240;
     private static final int PUSH_SIZE = 256;
     /** Size of a RainParams block (std140 / push layout: 6 x 16 bytes). */
     static final int PARAMS_BYTES = 96;
@@ -246,8 +250,8 @@ final class RtRainPass {
         float sway2 = (float) ((seconds * 1.3 * 0.83) % (2 * Math.PI));
         // the shared wind (Wind, the pack's WIND_* options): horizontal blocks per block of fall, eased over about one
         // second (a change of the slant shifts the drop columns sideways in proportion to their height)
-        double[] w = Wind.combined(packBool("WIND_WEATHER"), packFloat("WIND_STORM", 2.5f));
-        double slant = packFloat("WIND_STRENGTH", 1f) * (snow ? 0.32 : 0.14);
+        double[] w = Wind.combined(PackOptions.flag("WIND_WEATHER"), PackOptions.number("WIND_STORM", 2.5f));
+        double slant = PackOptions.number("WIND_STRENGTH", 1f) * (snow ? 0.32 : 0.14);
         long nowNanos = System.nanoTime();
         double ease = lastSlantNanos == 0L ? 1.0 : 1.0 - Math.exp(-Math.min((nowNanos - lastSlantNanos) / 1e9, 1.0) / 1.0); // ~1 s: gusts show (drift keeps the columns near the camera still)
         lastSlantNanos = nowNanos;
@@ -263,17 +267,17 @@ final class RtRainPass {
             double mag = Math.hypot(slantX, slantZ);
             RTBridge.LOGGER.info("[RTBridge] Rain debug: {} slant ({}, {}) = {} blocks sideways per block of fall, moving towards {} deg; wind source {}; camera y {}",
                     snow ? "snow" : "rain", String.format("%.3f", slantX), String.format("%.3f", slantZ), String.format("%.3f", mag),
-                    Math.round(Math.toDegrees(Math.atan2(slantX, slantZ))), java.util.Arrays.toString(w), String.format("%.1f", cam.y));
+                    Math.round(Math.toDegrees(Math.atan2(slantX, slantZ))), Arrays.toString(w), String.format("%.1f", cam.y));
         }
         bb.putFloat(offset, (float) (cam.x - scene.originX())).putFloat(offset + 4, (float) (cam.y - scene.originY()))
                 .putFloat(offset + 8, (float) (cam.z - scene.originZ())).putFloat(offset + 12, MAX_DISTANCE);
         bb.putInt(offset + 16, scene.originX()).putInt(offset + 20, scene.originY()).putInt(offset + 24, scene.originZ())
-                .putFloat(offset + 28, Math.max(0.05f, packFloat("RAIN_STREAK_LENGTH", 0.35f)));
+                .putFloat(offset + 28, Math.max(0.05f, PackOptions.number("RAIN_STREAK_LENGTH", 0.35f)));
         bb.putFloat(offset + 32, strength).putFloat(offset + 36, fall).putFloat(offset + 40, sway).putFloat(offset + 44, thunder);
         bb.putFloat(offset + 48, windX).putFloat(offset + 52, windZ).putFloat(offset + 56, pixelAngle)
                 .putFloat(offset + 60, flakeCount(snow, strength, thunder));
         bb.putInt(offset + 64, 1).putInt(offset + 68, snow ? 1 : 0).putFloat(offset + 72, sway2)
-                .putFloat(offset + 76, Math.max(0.1f, packFloat("SNOW_SIZE", 1f)));
+                .putFloat(offset + 76, Math.max(0.1f, PackOptions.number("SNOW_SIZE", 1f)));
         bb.putFloat(offset + 80, (float) driftX).putFloat(offset + 84, (float) driftZ).putFloat(offset + 88, 0f).putFloat(offset + 92, 0f);
         return true;
     }
@@ -286,14 +290,14 @@ final class RtRainPass {
      * brings ~4x the flakes of normal snowfall, a light start few.
      */
     private static float flakeCount(boolean snow, float strength, float thunder) {
-        float start = packFloat("PRECIP_FOG_START", 24f);
+        float start = PackOptions.number("PRECIP_FOG_START", 24f);
         float visibility = snow
-                ? lerp(packFloat("SNOW_VISIBILITY", 400f), packFloat("SNOW_STORM_VISIBILITY", 120f), thunder)
-                : lerp(packFloat("RAIN_VISIBILITY", 3000f), packFloat("RAIN_STORM_VISIBILITY", 800f), thunder);
+                ? lerp(PackOptions.number("SNOW_VISIBILITY", 400f), PackOptions.number("SNOW_STORM_VISIBILITY", 120f), thunder)
+                : lerp(PackOptions.number("RAIN_VISIBILITY", 3000f), PackOptions.number("RAIN_STORM_VISIBILITY", 800f), thunder);
         double sigma = 3.0 / Math.max(fogPath(visibility, start), 1.0);
         double reference = 3.0 / Math.max(fogPath(snow ? 400f : 3000f, 24f), 1.0);
         double thickness = Math.min(sigma / reference, 6.0) * strength;
-        return (float) (packFloat("RAIN_DENSITY", 1f) * 1.2 * thickness);
+        return (float) (PackOptions.number("RAIN_DENSITY", 1f) * 1.2 * thickness);
     }
 
     /** The pack's PrecipFogPath: d - s (1 - exp(-d / s)). */
@@ -312,8 +316,9 @@ final class RtRainPass {
 
     RtRainPass(RayTracing rt) {
         this.rt = rt;
+        PushConstants.require(rt, PUSH_SIZE);
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            ByteBuffer spirv = compile();
+            ByteBuffer spirv = GlslCompiler.compute(SHADER, "rtbridge_rt_rain.comp", "rain shader");
             LongBuffer out = stack.mallocLong(1);
             RayTracing.check(vkCreateShaderModule(rt.vk, VkShaderModuleCreateInfo.calloc(stack).sType$Default().pCode(spirv), null, out), "vkCreateShaderModule");
             shaderModule = out.get(0);
@@ -354,30 +359,6 @@ final class RtRainPass {
             nearestSampler = out.get(0);
         }
         RTBridge.LOGGER.info("[RTBridge] Ray traced rain ready");
-    }
-
-    static ByteBuffer compile() {
-        long compiler = shaderc_compiler_initialize();
-        long options = shaderc_compile_options_initialize();
-        try {
-            shaderc_compile_options_set_target_env(options, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
-            shaderc_compile_options_set_target_spirv(options, shaderc_spirv_version_1_5);
-            shaderc_compile_options_set_optimization_level(options, shaderc_optimization_level_performance);
-            long result = shaderc_compile_into_spv(compiler, SHADER, shaderc_compute_shader, "rtbridge_rt_rain.comp", "main", options);
-            try {
-                if (shaderc_result_get_compilation_status(result) != shaderc_compilation_status_success)
-                    throw new IllegalStateException("rain shader: " + shaderc_result_get_error_message(result));
-                ByteBuffer bytes = shaderc_result_get_bytes(result);
-                ByteBuffer copy = MemoryUtil.memAlloc(bytes.remaining());
-                copy.put(bytes).flip();
-                return copy;
-            } finally {
-                shaderc_result_release(result);
-            }
-        } finally {
-            shaderc_compile_options_release(options);
-            shaderc_compiler_release(compiler);
-        }
     }
 
     /**
@@ -443,13 +424,13 @@ final class RtRainPass {
             float[] jitter = RtShadowPass.jitter(frame, dlssJitter);
 
             ByteBuffer pc = stack.malloc(PUSH_SIZE);
-            projectionInverse.get(0, pc);
-            viewInverse.get(64, pc);
-            if (!writeParams(pc, 128, scene, projection, renderH)) return;
-            pc.putFloat(224, (jitter[0] * 2f - 1f) / fullW).putFloat(228, (jitter[1] * 2f - 1f) / fullH)
-                    .putFloat(232, 1f / fullW).putFloat(236, 1f / fullH);
-            pc.putInt(240, renderW).putInt(244, renderH).putInt(248, frame)
-                    .putInt(252, (glStyle ? 2 : 0) | (DlssConfig.instance().rtRainDebug ? 4 : 0));
+            projectionInverse.get(PROJECTION_INVERSE, pc);
+            viewInverse.get(VIEW_INVERSE, pc);
+            if (!writeParams(pc, RAIN_PARAMS, scene, projection, renderH)) return;
+            pc.putFloat(RAIN_SCREEN, (jitter[0] * 2f - 1f) / fullW).putFloat(RAIN_SCREEN + 4, (jitter[1] * 2f - 1f) / fullH)
+                    .putFloat(RAIN_SCREEN + 8, 1f / fullW).putFloat(RAIN_SCREEN + 12, 1f / fullH);
+            pc.putInt(RAIN_REGION, renderW).putInt(RAIN_REGION + 4, renderH).putInt(RAIN_REGION + 8, frame)
+                    .putInt(RAIN_REGION + 12, (glStyle ? 2 : 0) | (DlssConfig.instance().rtRainDebug ? 4 : 0));
 
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, stack.longs(set), null);
@@ -469,36 +450,12 @@ final class RtRainPass {
 
     /** The pack's RT_RAIN toggle (Iris option values; off when unreadable). */
     private static boolean packRainOn() {
-        return packBool("RT_RAIN");
+        return PackOptions.flag("RT_RAIN");
     }
 
     /** The pack's RAIN_REFLECTIONS toggle: rain along the reflection rays too (off by default). */
     static boolean reflectionsOn() {
-        return packBool("RT_RAIN") && packBool("RAIN_REFLECTIONS");
-    }
-
-    static boolean packBool(String name) {
-        try {
-            return net.irisshaders.iris.Iris.getCurrentPack()
-                    .map(pack -> {
-                        var values = pack.getShaderPackOptions().getOptionValues();
-                        // (an option Iris does not know: off; getBooleanValueOrDefault would say true, with a warning
-                        // in the log every call)
-                        return values.getOptionSet().isBooleanOption(name) && values.getBooleanValueOrDefault(name);
-                    }).orElse(false);
-        } catch (RuntimeException e) {
-            return false;
-        }
-    }
-
-    private static float packFloat(String name, float fallback) {
-        try {
-            return net.irisshaders.iris.Iris.getCurrentPack()
-                    .map(pack -> Float.parseFloat(pack.getShaderPackOptions().getOptionValues().getStringValueOrDefault(name).trim()))
-                    .orElse(fallback);
-        } catch (RuntimeException e) {
-            return fallback;
-        }
+        return PackOptions.flag("RT_RAIN") && PackOptions.flag("RAIN_REFLECTIONS");
     }
 
     void destroy() {

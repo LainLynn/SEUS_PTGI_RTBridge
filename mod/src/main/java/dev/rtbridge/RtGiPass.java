@@ -5,6 +5,9 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.vulkan.VulkanConst;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
+import net.irisshaders.iris.Iris;
+import net.irisshaders.iris.pbr.texture.PBRAtlasHolder;
+import net.irisshaders.iris.pbr.texture.TextureAtlasExtension;
 import net.irisshaders.iris.shadows.ShadowRenderer;
 import net.irisshaders.iris.targets.RenderTarget;
 import net.irisshaders.iris.uniforms.CapturedRenderingState;
@@ -14,15 +17,19 @@ import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
+import org.joml.Vector4f;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.util.vma.Vma;
 import org.lwjgl.vulkan.*;
 
 import java.nio.ByteBuffer;
 import java.nio.LongBuffer;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.function.IntFunction;
 
-import static org.lwjgl.util.shaderc.Shaderc.*;
+import static dev.rtbridge.PushConstants.*;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 import static org.lwjgl.vulkan.VK10.*;
 
@@ -51,6 +58,9 @@ final class RtGiPass {
     private static final float LIT_HAZE_DISTANCE = 64f;
     /** Lit haze: Henyey-Greenstein asymmetry of snow flakes / rain drops (forward scattering: halos towards lights). */
     private static final float LIT_HAZE_G = 0.5f;
+    /** Push constant offsets after the common part (the shader's Params, in its order). */
+    private static final int SECTION_GRID = 200, GRID_RADIUS = 208, TORCH_SCALE = 216, TORCH_BOUNCE = 220, EMITTER_SCALE = 224,
+            EMITTER_BOUNCE = 228, HELD_LIGHTS = 232, HELD_COUNT = 240, HELD_SCALE = 244, POM_DEPTH = 248, LAVA_SCALE = 252;
     private static final int PUSH_SIZE = 256;
     /** Longest GI ray (the pack's voxel walk is 120 steps) / reflection ray. */
     private static final float MAX_DISTANCE = 128f, MAX_REFLECTION_DISTANCE = 256f;
@@ -1381,8 +1391,6 @@ final class RtGiPass {
     private final boolean reflection;
     private final int mode;
     private long shaderModule, descriptorSetLayout, pipelineLayout, pipeline, descriptorPool, nearestSampler;
-    private long depthImage, depthView;
-    private VulkanGpuTexture depthTexture;
     private boolean warnedStorage, loggedFirst;
     int lastRunFrame = Integer.MIN_VALUE / 2;
 
@@ -1390,6 +1398,7 @@ final class RtGiPass {
         this.rt = rt;
         this.mode = mode;
         this.reflection = mode == MODE_REFLECTIONS;
+        PushConstants.require(rt, PUSH_SIZE);
         try (MemoryStack stack = MemoryStack.stackPush()) {
             ByteBuffer spirv = compile(RayTracing.positionFetch, mode);
             LongBuffer out = stack.mallocLong(1);
@@ -1441,39 +1450,9 @@ final class RtGiPass {
     }
 
     static ByteBuffer compile(boolean positionFetch, int mode) {
-        long compiler = shaderc_compiler_initialize();
-        long options = shaderc_compile_options_initialize();
-        try {
-            shaderc_compile_options_set_target_env(options, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
-            shaderc_compile_options_set_target_spirv(options, shaderc_spirv_version_1_5);
-            shaderc_compile_options_set_optimization_level(options, shaderc_optimization_level_performance);
-            shaderc_compile_options_add_macro_definition(options, "TORCH_KELVIN", TORCH_KELVIN + ".0");
-            if (positionFetch) shaderc_compile_options_add_macro_definition(options, "POSITION_FETCH", "1");
-            shaderc_compile_options_add_macro_definition(options, "RT_MODE", Integer.toString(mode));
-            // (source from the heap: the String overload copies it onto LWJGL's 64 KiB thread stack, too small for it)
-            ByteBuffer source = MemoryUtil.memUTF8(SHADER, false), name = MemoryUtil.memUTF8("rtbridge_rt_gi.comp"), entry = MemoryUtil.memUTF8("main");
-            long result;
-            try {
-                result = shaderc_compile_into_spv(compiler, source, shaderc_compute_shader, name, entry, options);
-            } finally {
-                MemoryUtil.memFree(source);
-                MemoryUtil.memFree(name);
-                MemoryUtil.memFree(entry);
-            }
-            try {
-                if (shaderc_result_get_compilation_status(result) != shaderc_compilation_status_success)
-                    throw new IllegalStateException("ray traced GI shader: " + shaderc_result_get_error_message(result));
-                ByteBuffer bytes = shaderc_result_get_bytes(result);
-                ByteBuffer copy = MemoryUtil.memAlloc(bytes.remaining());
-                copy.put(bytes).flip();
-                return copy;
-            } finally {
-                shaderc_result_release(result);
-            }
-        } finally {
-            shaderc_compile_options_release(options);
-            shaderc_compiler_release(compiler);
-        }
+        List<String> defines = new ArrayList<>(List.of("TORCH_KELVIN", TORCH_KELVIN + ".0", "RT_MODE", Integer.toString(mode)));
+        if (positionFetch) defines.addAll(List.of("POSITION_FETCH", "1"));
+        return GlslCompiler.compute(SHADER, "rtbridge_rt_gi.comp", "ray traced GI shader", defines.toArray(String[]::new));
     }
 
     /** @param outputs the prepass's outputs (as written; the shading pass reads them): colortex12-15 are the last four */
@@ -1493,7 +1472,7 @@ final class RtGiPass {
             }
         }
         VulkanGpuTexture out = (VulkanGpuTexture) views[0].texture();
-        ensureDepthView((VulkanGpuTexture) depth);
+        long depthView = rt.depthView(depth);
         GpuTextureView atlasView = Minecraft.getInstance().getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView();
 
         int fullW = out.getWidth(0), fullH = out.getHeight(0);
@@ -1582,25 +1561,25 @@ final class RtGiPass {
             float[] jitter = RtShadowPass.jitter(frame, dlssJitter);
 
             ByteBuffer pc = stack.malloc(PUSH_SIZE);
-            projectionInverse.get(0, pc);
-            viewInverse.get(64, pc);
-            pc.putFloat(128, (float) (cam.x - scene.originX())).putFloat(132, (float) (cam.y - scene.originY()))
-                    .putFloat(136, (float) (cam.z - scene.originZ()))
-                    .putFloat(140, reflection ? reflectionDistance() : mode == MODE_LIT_HAZE ? LIT_HAZE_DISTANCE : MAX_DISTANCE);
+            projectionInverse.get(PROJECTION_INVERSE, pc);
+            viewInverse.get(VIEW_INVERSE, pc);
+            pc.putFloat(CAMERA_OFFSET, (float) (cam.x - scene.originX())).putFloat(CAMERA_OFFSET + 4, (float) (cam.y - scene.originY()))
+                    .putFloat(CAMERA_OFFSET + 8, (float) (cam.z - scene.originZ()))
+                    .putFloat(CAMERA_OFFSET + 12, reflection ? reflectionDistance() : mode == MODE_LIT_HAZE ? LIT_HAZE_DISTANCE : MAX_DISTANCE);
             if (mode == MODE_LIT_HAZE) {
                 // (no sun here: the fog's extinction, its start, the phase function's asymmetry)
-                pc.putFloat(144, litHazeSigma).putFloat(148, packOption("PRECIP_FOG_START")).putFloat(152, LIT_HAZE_G)
-                        .putFloat(156, packOption("PRECIP_LIGHT_START"));
+                pc.putFloat(LIGHT, litHazeSigma).putFloat(LIGHT + 4, packOption("PRECIP_FOG_START")).putFloat(LIGHT + 8, LIT_HAZE_G)
+                        .putFloat(LIGHT + 12, packOption("PRECIP_LIGHT_START"));
             } else {
-                pc.putFloat(144, light.x).putFloat(148, light.y).putFloat(152, light.z)
-                        .putFloat(156, (float) Math.tan(Math.toRadians(DlssConfig.instance().rtSunRadius)));
+                pc.putFloat(LIGHT, light.x).putFloat(LIGHT + 4, light.y).putFloat(LIGHT + 8, light.z)
+                        .putFloat(LIGHT + 12, (float) Math.tan(Math.toRadians(DlssConfig.instance().rtSunRadius)));
             }
             if (mode == MODE_LIGHT_CACHE) {
                 // the pack's FractedCameraPosition (fract of the camera position + 0.5, 1 instead of 0)
-                pc.putFloat(160, fixedFract(cam.x)).putFloat(164, fixedFract(cam.y)).putFloat(168, fixedFract(cam.z)).putFloat(172, 0f);
+                pc.putFloat(SCREEN, fixedFract(cam.x)).putFloat(SCREEN + 4, fixedFract(cam.y)).putFloat(SCREEN + 8, fixedFract(cam.z)).putFloat(SCREEN + 12, 0f);
             } else {
-                pc.putFloat(160, (jitter[0] * 2f - 1f) / fullW).putFloat(164, (jitter[1] * 2f - 1f) / fullH)
-                        .putFloat(168, 1f / fullW).putFloat(172, 1f / fullH);
+                pc.putFloat(SCREEN, (jitter[0] * 2f - 1f) / fullW).putFloat(SCREEN + 4, (jitter[1] * 2f - 1f) / fullH)
+                        .putFloat(SCREEN + 8, 1f / fullW).putFloat(SCREEN + 12, 1f / fullH);
             }
             // (reflections: the direct light at their hits)
             boolean torches = DlssConfig.instance().rtTorchShadows;
@@ -1608,22 +1587,22 @@ final class RtGiPass {
             // (held lights and lightning bolts share the records: a bolt's segments first)
             boolean heldOn = DlssConfig.instance().rtHeldLight > 0f;
             boolean held = (mode == MODE_GI || mode == MODE_REFLECTIONS || mode == MODE_LIT_HAZE) && (heldOn || DlssConfig.instance().rtLightning > 0f && Lightning.active());
-            pc.putInt(176, traceW).putInt(180, traceH).putInt(184, frame)
-                    .putInt(188, (glStyle ? 2 : 0) | (mode << 2) | (torches ? 16 : 0) | (emitters ? 32 : 0) | (held ? 64 : 0)
+            pc.putInt(REGION, traceW).putInt(REGION + 4, traceH).putInt(REGION + 8, frame)
+                    .putInt(REGION + 12, (glStyle ? 2 : 0) | (mode << 2) | (torches ? 16 : 0) | (emitters ? 32 : 0) | (held ? 64 : 0)
                     | (RayTracing.skyDimension() ? 0 : 128) | (mode == MODE_GI && normalAtlasView != 0 ? 256 : 0)
                     | (reflection && DlssConfig.instance().rtTorchBounce >= 0.99f ? 512 : 0)
                     | (reflection && DlssConfig.instance().rtEmissiveBounce >= 0.99f ? 1024 : 0)
                     | (reflection || mode == MODE_LIT_HAZE ? 0 : DlssConfig.instance().rtGiDebug << 12));
             // std430 push block: uvec2 sectionTable @192, uvec2 sectionGrid @200, ivec2 gridRadius @208
-            pc.putLong(192, scene.sectionTableAddress()).putLong(200, scene.sectionGridAddress())
-                    .putInt(208, RtScene.GRID_R).putInt(212, RtScene.GRID_RY)
-                    .putFloat(216, DlssConfig.instance().rtTorchLight)
-                    .putFloat(220, reflection ? 0.125f * packOption("GI_LIGHT_TORCH_INTENSITY") : DlssConfig.instance().rtTorchBounce);
+            pc.putLong(SECTION_TABLE, scene.sectionTableAddress()).putLong(SECTION_GRID, scene.sectionGridAddress())
+                    .putInt(GRID_RADIUS, RtScene.GRID_R).putInt(GRID_RADIUS + 4, RtScene.GRID_RY)
+                    .putFloat(TORCH_SCALE, DlssConfig.instance().rtTorchLight)
+                    .putFloat(TORCH_BOUNCE, reflection ? 0.125f * packOption("GI_LIGHT_TORCH_INTENSITY") : DlssConfig.instance().rtTorchBounce);
             // light-emitting blocks in light box glow units: the pack scales glow by 0.125 x GI_LIGHT_TORCH_INTENSITY
             // in GI (by GI_LIGHT_TORCH_INTENSITY in the light cache), their own light is 0.1 x GI_LIGHT_BLOCK_INTENSITY
             float blockToTorch = packOption("GI_LIGHT_BLOCK_INTENSITY") / Math.max(packOption("GI_LIGHT_TORCH_INTENSITY"), 1e-3f);
-            pc.putFloat(224, DlssConfig.instance().rtEmissiveLight * 0.8f * blockToTorch)
-                    .putFloat(228, DlssConfig.instance().rtEmissiveBounce * blockToTorch);
+            pc.putFloat(EMITTER_SCALE, DlssConfig.instance().rtEmissiveLight * 0.8f * blockToTorch)
+                    .putFloat(EMITTER_BOUNCE, DlssConfig.instance().rtEmissiveBounce * blockToTorch);
             // held light sources: this frame's records in a buffer the GPU reads until the frame is done
             long heldAddress = 0L;
             int heldCount = 0;
@@ -1637,10 +1616,10 @@ final class RtGiPass {
                 heldAddress = heldBuffer.address();
                 rt.recycle(heldBuffer);
             }
-            pc.putLong(232, heldAddress).putInt(240, heldCount)
-                    .putFloat(244, DlssConfig.instance().rtHeldLight * packOption("HELD_LIGHT"))
-                    .putFloat(248, packOption("PARALLAX_DEPTH") * 0.2f)
-                    .putFloat(252, DlssConfig.instance().rtLavaLight);
+            pc.putLong(HELD_LIGHTS, heldAddress).putInt(HELD_COUNT, heldCount)
+                    .putFloat(HELD_SCALE, DlssConfig.instance().rtHeldLight * packOption("HELD_LIGHT"))
+                    .putFloat(POM_DEPTH, packOption("PARALLAX_DEPTH") * 0.2f)
+                    .putFloat(LAVA_SCALE, DlssConfig.instance().rtLavaLight);
             if (mode == MODE_GI && DlssConfig.instance().rtLightReuse && (torches || emitters || held)) {
                 fillReuse(cb, reuseParams, traceW, traceH, frame, cam, scene, pc.getFloat(160), pc.getFloat(164), projection,
                         new Matrix4f(CapturedRenderingState.INSTANCE.getGbufferModelView()));
@@ -1691,10 +1670,10 @@ final class RtGiPass {
      */
     void runLitHaze(VkCommandBuffer cb, RtScene scene, GpuTextureView out12, GpuTexture depth, boolean dlssJitter) {
         if (out12 == null || !RayTracing.skyDimension()) return;
-        if (!RtRainPass.packBool("PRECIP_FOG") || packOption("PRECIP_LOCAL_LIGHT") <= 0f) return;
+        if (!PackOptions.flag("PRECIP_FOG") || packOption("PRECIP_LOCAL_LIGHT") <= 0f) return;
         DlssConfig c = DlssConfig.instance();
         if (!c.rtTorchShadows && !c.rtEmissiveShadows && c.rtHeldLight <= 0f) return;
-        org.joml.Vector4f weather = Weather.current();
+        Vector4f weather = Weather.current();
         if (weather.x <= 0.001f) return;
         // the pack's PrecipFogSigma without its sky exposure (eyeBrightnessSmooth): composite5 multiplies by its own
         float start = packOption("PRECIP_FOG_START");
@@ -1741,8 +1720,10 @@ final class RtGiPass {
     private static final int RESERVOIR_BYTES = 48;
     /** A reservoir counts for at most this many past samples (keeps old light picks from dominating). */
     private static final int M_CAP = 10;
-    /** Neighbours of the reprojected pixel looked at, and their distance (GI pixels). */
-    /** Neighbours: none (tested offline: with unshadowed targets they add blotches, not noise reduction). */
+    /**
+     * Neighbours of the reprojected pixel looked at, and their distance (GI pixels). None: tested offline, with
+     * unshadowed targets they add blotches instead of reducing noise.
+     */
     private static final int REUSE_NEIGHBOURS = 0, REUSE_RADIUS = 0;
     /** Last frame's and this frame's reservoirs (swapped every frame), one per traced pixel. */
     private final RayTracing.Buffer[] reservoirs = new RayTracing.Buffer[2];
@@ -1804,8 +1785,8 @@ final class RtGiPass {
     private static long normalAtlasView() {
         try {
             if (Minecraft.getInstance().getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS)
-                    instanceof net.irisshaders.iris.pbr.texture.TextureAtlasExtension ext) {
-                net.irisshaders.iris.pbr.texture.PBRAtlasHolder holder = ext.getPBRHolder();
+                    instanceof TextureAtlasExtension ext) {
+                PBRAtlasHolder holder = ext.getPBRHolder();
                 if (holder != null && holder.getNormalAtlas() != null
                         && holder.getNormalAtlas().getTextureView() instanceof VulkanGpuTextureView view) return view.vkImageView();
             }
@@ -1815,15 +1796,9 @@ final class RtGiPass {
         return 0L;
     }
 
-    /** A float option of the current shader pack (its default when unset or unreadable: 1). */
+    /** A number option of the current shader pack (1 without a pack or such an option). */
     private static float packOption(String name) {
-        try {
-            return net.irisshaders.iris.Iris.getCurrentPack()
-                    .map(pack -> Float.parseFloat(pack.getShaderPackOptions().getOptionValues().getStringValueOrDefault(name).trim()))
-                    .orElse(1f);
-        } catch (RuntimeException e) {
-            return 1f;
-        }
+        return PackOptions.number(name, 1f);
     }
 
     /**
@@ -1837,33 +1812,14 @@ final class RtGiPass {
         return f == 0f ? 1f : f;
     }
 
-    private void ensureDepthView(VulkanGpuTexture depth) {
-        // (the texture object, not the VkImage handle: a recreated texture can reuse the handle value)
-        if (depthView != 0 && depthTexture == depth && !depth.isClosed()) return;
-        if (depthView != 0) {
-            long old = depthView;
-            rt.retire(() -> vkDestroyImageView(rt.vk, old, null));
-        }
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            VkImageViewCreateInfo vi = VkImageViewCreateInfo.calloc(stack).sType$Default().image(depth.vkImage())
-                    .viewType(VK_IMAGE_VIEW_TYPE_2D).format(VulkanConst.toVk(depth.getFormat()))
-                    .subresourceRange(r -> r.aspectMask(VK_IMAGE_ASPECT_DEPTH_BIT).levelCount(1).layerCount(1));
-            LongBuffer out = stack.mallocLong(1);
-            RayTracing.check(vkCreateImageView(rt.vk, vi, null, out), "vkCreateImageView(depth)");
-            depthView = out.get(0);
-            depthImage = depth.vkImage();
-            depthTexture = depth;
-        }
-    }
-
     private void logHazeProbe() {
         long now = System.currentTimeMillis();
         if (now - probeLogged < 1000) return;
         probeLogged = now;
-        org.lwjgl.util.vma.Vma.vmaInvalidateAllocation(rt.vma, probe.allocation(), 0, VK_WHOLE_SIZE);
+        Vma.vmaInvalidateAllocation(rt.vma, probe.allocation(), 0, VK_WHOLE_SIZE);
         long a = probe.mapped();
-        java.util.function.IntFunction<Float> f = i -> MemoryUtil.memGetFloat(a + 4L * i);
-        java.util.function.IntFunction<Integer> u = i -> MemoryUtil.memGetInt(a + 4L * i);
+        IntFunction<Float> f = i -> MemoryUtil.memGetFloat(a + 4L * i);
+        IntFunction<Integer> u = i -> MemoryUtil.memGetInt(a + 4L * i);
         if (u.apply(16) != 7) return;
         RTBridge.LOGGER.info(String.format("[RTBridge] Haze probe: ray %.1f blocks, left grid at %.1f; cells %d (valid %d, lit %d), brightest %.4g at %.1f; grid light (%.4g %.4g %.4g); held records %d, nearest %.1f from the ray at %.1f, their light (%.4g %.4g %.4g); sigma %.4g",
                 f.apply(0), f.apply(6), u.apply(1), u.apply(2), u.apply(3), f.apply(4), f.apply(5), f.apply(7), f.apply(8), f.apply(9),
@@ -1878,14 +1834,14 @@ final class RtGiPass {
         long now = System.currentTimeMillis();
         if (now - probeLogged < 1000) return;
         probeLogged = now;
-        org.lwjgl.util.vma.Vma.vmaInvalidateAllocation(rt.vma, probe.allocation(), 0, VK_WHOLE_SIZE);
+        Vma.vmaInvalidateAllocation(rt.vma, probe.allocation(), 0, VK_WHOLE_SIZE);
         long a = probe.mapped();
-        java.util.function.IntFunction<Float> f = i -> MemoryUtil.memGetFloat(a + 4L * i);
-        java.util.function.IntFunction<Integer> u = i -> MemoryUtil.memGetInt(a + 4L * i);
+        IntFunction<Float> f = i -> MemoryUtil.memGetFloat(a + 4L * i);
+        IntFunction<Integer> u = i -> MemoryUtil.memGetInt(a + 4L * i);
         int ox = scene.originX(), oy = scene.originY(), oz = scene.originZ();
         Vec3 cam = Minecraft.getInstance().gameRenderer.mainCamera().position();
-        java.util.function.IntFunction<String> wp = i -> String.format("(%.3f %.3f %.3f)", f.apply(i) + ox, f.apply(i + 1) + oy, f.apply(i + 2) + oz);
-        java.util.function.IntFunction<String> v = i -> String.format("(%.4f %.4f %.4f)", f.apply(i), f.apply(i + 1), f.apply(i + 2));
+        IntFunction<String> wp = i -> String.format("(%.3f %.3f %.3f)", f.apply(i) + ox, f.apply(i + 1) + oy, f.apply(i + 2) + oz);
+        IntFunction<String> v = i -> String.format("(%.4f %.4f %.4f)", f.apply(i), f.apply(i + 1), f.apply(i + 2));
         int state = u.apply(1);
         StringBuilder b = new StringBuilder(String.format("[RTBridge] Probe frame %d cam (%.3f %.3f %.3f) dist %.2f state %d | surface rel %s start %s normal %s origin %s flags %d",
                 u.apply(0), cam.x, cam.y, cam.z, Math.sqrt(f.apply(2) * f.apply(2) + f.apply(3) * f.apply(3) + f.apply(4) * f.apply(4)), state,
@@ -1904,7 +1860,6 @@ final class RtGiPass {
         if (probe != null) rt.destroyBuffer(probe);
         if (hazeGrid != null) rt.destroyBuffer(hazeGrid);
         for (int i = 0; i < 2; i++) if (reservoirs[i] != null) rt.destroyBuffer(reservoirs[i]);
-        if (depthView != 0) vkDestroyImageView(rt.vk, depthView, null);
         vkDestroySampler(rt.vk, nearestSampler, null);
         vkDestroyDescriptorPool(rt.vk, descriptorPool, null);
         vkDestroyPipeline(rt.vk, pipeline, null);

@@ -4,8 +4,11 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Vector4f;
+
+import java.lang.reflect.Field;
 
 /**
  * Uniform rtbridgeAurora for the pack's polar lights (lib/Aurora.inc): x = visibility (0..1, before the pack's own
@@ -65,7 +68,7 @@ public final class Aurora {
         double intoNight = clock - 12000.0 - night * 24000.0 + pt; // ticks since dusk
         if (night != lastNight) { // (read once a night: the option menu changes it rarely)
             lastNight = night;
-            frequency = packOption("AURORA_FREQUENCY", 17f);
+            frequency = PackOptions.number("AURORA_FREQUENCY", 17f);
         }
         long seed = seed(level) ^ night * 0x9E3779B97F4A7C15L;
         float vis = 0f, act = 0f;
@@ -97,7 +100,7 @@ public final class Aurora {
             seedFor = level;
             long s = 0L;
             try {
-                java.lang.reflect.Field f = net.minecraft.world.level.biome.BiomeManager.class.getDeclaredField("biomeZoomSeed");
+                Field f = BiomeManager.class.getDeclaredField("biomeZoomSeed");
                 f.setAccessible(true);
                 s = f.getLong(level.getBiomeManager());
             } catch (ReflectiveOperationException | RuntimeException e) {
@@ -115,15 +118,5 @@ public final class Aurora {
         z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
         z ^= z >>> 31;
         return (z >>> 11) * 0x1.0p-53;
-    }
-
-    private static float packOption(String name, float fallback) {
-        try {
-            return net.irisshaders.iris.Iris.getCurrentPack()
-                    .map(pack -> Float.parseFloat(pack.getShaderPackOptions().getOptionValues().getStringValueOrDefault(name).trim()))
-                    .orElse(fallback);
-        } catch (RuntimeException e) {
-            return fallback;
-        }
     }
 }

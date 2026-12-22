@@ -1,6 +1,7 @@
 package dev.rtbridge;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.world.phys.Vec3;
 import org.joml.Vector4f;
 
 import java.util.SplittableRandom;
@@ -65,7 +66,7 @@ public final class Wind {
         living = false;
         DlssConfig cfg = DlssConfig.instance();
         if (cfg.livingWind && LivingWindCompat.present()) {
-            net.minecraft.world.phys.Vec3 cam = mc.gameRenderer.mainCamera().position();
+            Vec3 cam = mc.gameRenderer.mainCamera().position();
             double k = cfg.livingWindScale;
             if (LivingWindCompat.read(cam.x, cam.y, cam.z, 0.05, lw)) {
                 living = true;

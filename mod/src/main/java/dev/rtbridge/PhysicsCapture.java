@@ -4,6 +4,7 @@ import com.mojang.renderpearl.api.vertex.VertexFormat;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
 import net.diebuddies.physics.Model;
 import net.diebuddies.physics.PhysicsWorld;
+import net.irisshaders.iris.uniforms.SystemTimeUniforms;
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
@@ -205,6 +206,6 @@ public final class PhysicsCapture {
     }
 
     private static int frameCounter() {
-        return net.irisshaders.iris.uniforms.SystemTimeUniforms.COUNTER.getAsInt();
+        return SystemTimeUniforms.COUNTER.getAsInt();
     }
 }

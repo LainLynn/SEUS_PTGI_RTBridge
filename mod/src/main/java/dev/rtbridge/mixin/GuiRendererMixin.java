@@ -1,5 +1,6 @@
 package dev.rtbridge.mixin;
 
+import dev.rtbridge.GpuProfiler;
 import net.minecraft.client.gui.render.GuiRenderer;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -11,11 +12,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class GuiRendererMixin {
     @Inject(method = "render", at = @At("HEAD"), require = 0)
     private void rtBridge$beforeGui(CallbackInfo ci) {
-        dev.rtbridge.GpuProfiler.mark("HUD / GUI");
+        GpuProfiler.mark("HUD / GUI");
     }
 
     @Inject(method = "render", at = @At("RETURN"), require = 0)
     private void rtBridge$afterGui(CallbackInfo ci) {
-        dev.rtbridge.GpuProfiler.mark("after HUD / GUI (until the swapchain blit)");
+        GpuProfiler.mark("after HUD / GUI (until the swapchain blit)");
     }
 }

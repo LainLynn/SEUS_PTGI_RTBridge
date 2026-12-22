@@ -94,11 +94,7 @@ final class NativeBridge {
         MemorySegment.copy(handles, 0, frameHandles, ValueLayout.JAVA_LONG, 0, handles.length);
         MemorySegment.copy(ints, 0, frameInts, JAVA_INT, 0, ints.length);
         MemorySegment.copy(floats, 0, frameFloats, ValueLayout.JAVA_FLOAT, 0, floats.length);
-        try {
-            return (int) evaluateFrame.invokeExact(frameHandles, frameInts, frameFloats);
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        return callInt(() -> (int) evaluateFrame.invokeExact(frameHandles, frameInts, frameFloats));
     }
 
     String lastError() {
@@ -113,30 +109,20 @@ final class NativeBridge {
 
     /** @return {result, fgAvailable, fgNeedsDriver, fgMinDriverMajor, fgInitResult} */
     int[] queryFgCaps() {
-        try (Arena arena = Arena.ofConfined()) {
+        return withArena(arena -> {
             MemorySegment out = arena.allocate(JAVA_INT, 4);
             int r = (int) queryFgCaps.invokeExact(out);
             int[] caps = out.toArray(ValueLayout.JAVA_INT);
             return new int[]{r, caps[0], caps[1], caps[2], caps[3]};
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        });
     }
 
     int fgCaptureDepth(long cmd, long image, int format, int w, int h, int baseX, int baseY) {
-        try {
-            return (int) fgCaptureDepth.invokeExact(ptr(cmd), image, format, w, h, baseX, baseY);
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        return callInt(() -> (int) fgCaptureDepth.invokeExact(ptr(cmd), image, format, w, h, baseX, baseY));
     }
 
     int fgCaptureHudless(long cmd, long image, int format, int w, int h) {
-        try {
-            return (int) fgCaptureHudless.invokeExact(ptr(cmd), image, format, w, h);
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        return callInt(() -> (int) fgCaptureHudless.invokeExact(ptr(cmd), image, format, w, h));
     }
 
     /** See dlss_fg_frame in rtbridge.cpp for the array layouts (fsr_fg_frame takes the same). Render thread only. */
@@ -155,113 +141,121 @@ final class NativeBridge {
         MemorySegment.copy(handles, 0, fgHandles, ValueLayout.JAVA_LONG, 0, handles.length);
         MemorySegment.copy(ints, 0, fgInts, JAVA_INT, 0, ints.length);
         MemorySegment.copy(floats, 0, fgFloats, ValueLayout.JAVA_FLOAT, 0, floats.length);
-        try {
-            return (int) fn.invokeExact(fgHandles, fgInts, fgFloats);
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        return callInt(() -> (int) fn.invokeExact(fgHandles, fgInts, fgFloats));
     }
 
     void setMainQueue(long queue) {
-        try {
+        run(() -> {
             setMainQueue.invokeExact(ptr(queue));
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        });
     }
 
     int fgpInvalidateSwapchain() {
-        try {
-            return (int) fgpInvalidateSwapchain.invokeExact();
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        return callInt(() -> (int) fgpInvalidateSwapchain.invokeExact());
     }
 
     int fgpStart(int family, int index, boolean lowLatency) {
-        try {
-            return (int) fgpStart.invokeExact(family, index, lowLatency ? 1 : 0);
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        return callInt(() -> (int) fgpStart.invokeExact(family, index, lowLatency ? 1 : 0));
     }
 
     void fgpStop() {
-        try {
+        run(() -> {
             fgpStop.invokeExact();
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        });
     }
 
     int fgpDrain(int timeoutMs) {
-        try {
-            return (int) fgpDrain.invokeExact(timeoutMs);
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        return callInt(() -> (int) fgpDrain.invokeExact(timeoutMs));
     }
 
     /** Returns the ring slot (or -1); outGen receives {generated image, generated view}. */
     int fgpPrepare(long cmd, long srcImage, int format, int w, int h, long[] outGen) {
-        try (Arena arena = Arena.ofConfined()) {
+        return withArena(arena -> {
             MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG, 2);
             int slot = (int) fgpPrepare.invokeExact(ptr(cmd), srcImage, format, w, h, out);
             outGen[0] = out.getAtIndex(ValueLayout.JAVA_LONG, 0);
             outGen[1] = out.getAtIndex(ValueLayout.JAVA_LONG, 1);
             return slot;
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        });
     }
 
     int fgpQueue(int slot, long timeline, long value, boolean hasGen, long swapchain, int w, int h, long presentId) {
-        try {
-            return (int) fgpQueue.invokeExact(slot, timeline, value, hasGen ? 1 : 0, swapchain, w, h, presentId);
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        return callInt(() -> (int) fgpQueue.invokeExact(slot, timeline, value, hasGen ? 1 : 0, swapchain, w, h, presentId));
     }
 
     int fgpTakeError() {
-        try {
-            return (int) fgpTakeError.invokeExact();
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        return callInt(() -> (int) fgpTakeError.invokeExact());
     }
 
     /** {presented, skippedGen, intervalMicros} */
     long[] fgpStats() {
-        try (Arena arena = Arena.ofConfined()) {
+        return withArena(arena -> {
             MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG, 3);
             fgpStats.invokeExact(out);
             return out.toArray(ValueLayout.JAVA_LONG);
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        });
     }
 
     float readFgGpuTimeUs() {
-        try {
-            return (float) readFgGpuTimeUs.invokeExact();
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        return callFloat(() -> (float) readFgGpuTimeUs.invokeExact());
     }
 
     /** Average GPU microseconds of the DLSS block since the last call, or -1. */
     float readGpuTimeUs() {
+        return callFloat(() -> (float) readGpuTimeUs.invokeExact());
+    }
+
+    int releaseFrameResources() {
+        return callInt(() -> (int) releaseFrameResources.invokeExact());
+    }
+
+    // ---- calls (a method handle's invokeExact declares Throwable) ----------------------------------------------
+
+    private interface IntCall {
+        int call() throws Throwable;
+    }
+
+    private interface FloatCall {
+        float call() throws Throwable;
+    }
+
+    private interface VoidCall {
+        void call() throws Throwable;
+    }
+
+    private interface ArenaCall<T> {
+        T call(Arena arena) throws Throwable;
+    }
+
+    private static int callInt(IntCall call) {
         try {
-            return (float) readGpuTimeUs.invokeExact();
+            return call.call();
         } catch (Throwable t) {
             throw new RuntimeException(t);
         }
     }
 
-    int releaseFrameResources() {
+    private static float callFloat(FloatCall call) {
         try {
-            return (int) releaseFrameResources.invokeExact();
+            return call.call();
+        } catch (Throwable t) {
+            throw new RuntimeException(t);
+        }
+    }
+
+    /** The call must be a statement ({ x.invokeExact(); }): as a lambda expression javac makes it return Object, which throws. */
+    private static void run(VoidCall call) {
+        try {
+            call.call();
+        } catch (Throwable t) {
+            throw new RuntimeException(t);
+        }
+    }
+
+    /** With memory for the call's arguments and results, freed after it. */
+    private static <T> T withArena(ArenaCall<T> call) {
+        try (Arena arena = Arena.ofConfined()) {
+            return call.call(arena);
         } catch (Throwable t) {
             throw new RuntimeException(t);
         }
@@ -277,63 +271,51 @@ final class NativeBridge {
     }
 
     int configure(Path appData, Path snippetDir, boolean verbose) {
-        try (Arena arena = Arena.ofConfined()) {
+        return withArena(arena -> {
             return (int) configure.invokeExact(
                     arena.allocateFrom(appData.toString(), StandardCharsets.UTF_8),
                     arena.allocateFrom(snippetDir.toString(), StandardCharsets.UTF_8),
                     verbose ? 1 : 0);
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        });
     }
 
     record ExtensionResult(int result, List<String> extensions) {}
 
     ExtensionResult instanceExtensions(int feature) {
-        try (Arena arena = Arena.ofConfined()) {
+        return withArena(arena -> {
             MemorySegment buf = arena.allocate(8192);
             MemorySegment len = arena.allocate(JAVA_INT);
             int r = (int) instanceExtensions.invokeExact(feature, buf, 8192, len);
             return new ExtensionResult(r, splitLines(buf.getString(0, StandardCharsets.UTF_8)));
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        });
     }
 
     ExtensionResult deviceExtensions(long instance, long physicalDevice, int feature) {
-        try (Arena arena = Arena.ofConfined()) {
+        return withArena(arena -> {
             MemorySegment buf = arena.allocate(8192);
             MemorySegment len = arena.allocate(JAVA_INT);
             int r = (int) deviceExtensions.invokeExact(ptr(instance), ptr(physicalDevice), feature, buf, 8192, len);
             return new ExtensionResult(r, splitLines(buf.getString(0, StandardCharsets.UTF_8)));
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        });
     }
 
     /** @return {result, supportBits (0 = supported), minHwArchitecture} */
     int[] featureRequirements(long instance, long physicalDevice, int feature) {
-        try (Arena arena = Arena.ofConfined()) {
+        return withArena(arena -> {
             MemorySegment bits = arena.allocate(JAVA_INT);
             MemorySegment arch = arena.allocate(JAVA_INT);
             int r = (int) featureRequirements.invokeExact(ptr(instance), ptr(physicalDevice), feature, bits, arch);
             return new int[]{r, bits.get(JAVA_INT, 0), arch.get(JAVA_INT, 0)};
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        });
     }
 
     int init(long instance, long physicalDevice, long device) {
-        try {
-            return (int) init.invokeExact(ptr(instance), ptr(physicalDevice), ptr(device));
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        return callInt(() -> (int) init.invokeExact(ptr(instance), ptr(physicalDevice), ptr(device)));
     }
 
     /** @return {result, srAvailable, srNeedsDriver, srMinMajor, srMinMinor, srInitResult, rrAvailable, rrInitResult} */
     int[] queryCaps() {
-        try (Arena arena = Arena.ofConfined()) {
+        return withArena(arena -> {
             MemorySegment out = arena.allocate(JAVA_INT, 7);
             int r = (int) queryCaps.invokeExact(out);
             int[] caps = out.toArray(ValueLayout.JAVA_INT);
@@ -341,17 +323,11 @@ final class NativeBridge {
             all[0] = r;
             System.arraycopy(caps, 0, all, 1, 7);
             return all;
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        });
     }
 
     int shutdown(long device) {
-        try {
-            return (int) shutdown.invokeExact(ptr(device));
-        } catch (Throwable t) {
-            throw new RuntimeException(t);
-        }
+        return callInt(() -> (int) shutdown.invokeExact(ptr(device)));
     }
 
     private static List<String> splitLines(String s) {

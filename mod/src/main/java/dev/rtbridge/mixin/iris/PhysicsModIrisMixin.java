@@ -7,6 +7,7 @@ import net.irisshaders.iris.pipeline.programs.ShaderSupplier;
 import net.irisshaders.iris.pipeline.transform.Patch;
 import net.irisshaders.iris.shaderpack.programs.ProgramSource;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
@@ -38,7 +39,7 @@ abstract class PhysicsModIrisMixin {
         if (rtBridge$replaced(name)) cir.setReturnValue(new ShaderSupplier(key, () -> null));
     }
 
-    @org.spongepowered.asm.mixin.Unique
+    @Unique
     private static boolean rtBridge$replaced(String name) {
         return PhysicsModCompat.present()
                 && (name.startsWith("physics_ocean") || name.startsWith("physics_liquid") || name.startsWith("physics_smoke"));

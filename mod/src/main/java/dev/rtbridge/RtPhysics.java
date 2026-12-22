@@ -1,5 +1,8 @@
 package dev.rtbridge;
 
+import net.fabricmc.loader.api.FabricLoader;
+import org.joml.Matrix4f;
+import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.KHRAccelerationStructure;
@@ -10,10 +13,16 @@ import org.lwjgl.vulkan.VkAccelerationStructureCreateInfoKHR;
 import org.lwjgl.vulkan.VkAccelerationStructureGeometryKHR;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
+import java.nio.LongBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.lwjgl.vulkan.KHRAccelerationStructure.*;
 import static org.lwjgl.vulkan.KHRRayTracingPositionFetch.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR;
@@ -34,7 +43,7 @@ final class RtPhysics {
     /** New models per frame (Physics Mod makes one per object, hundreds at once when plants / leaves break). */
     private static final int MAX_BUILDS_PER_FRAME = 64;
     private static final int EVICT_AFTER_FRAMES = 600;
-    private static final boolean PHYSICS_MOD = net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("physicsmod");
+    private static final boolean PHYSICS_MOD = FabricLoader.getInstance().isModLoaded("physicsmod");
 
     private record Key(PhysicsCapture.Mesh mesh, int tint, int texture) {
     }
@@ -85,7 +94,7 @@ final class RtPhysics {
     void frame(VkCommandBuffer cb, int originX, int originY, int originZ) {
         frame++;
         count = 0;
-        java.util.Arrays.fill(frameTextures, 0L);
+        Arrays.fill(frameTextures, 0L);
         List<PhysicsCapture.Instance> list = PHYSICS_MOD ? PhysicsCapture.instances() : List.of();
         if (!list.isEmpty()) {
             int n = Math.min(list.size(), MAX_OBJECTS);
@@ -101,7 +110,7 @@ final class RtPhysics {
             // a burst follows in the next frames (those objects are missing from the RT scene until then)
             int buildBudget = MAX_BUILD_TRIANGLES_PER_FRAME;
             Key[] keys = new Key[n];
-            java.util.LinkedHashSet<Key> toBuild = new java.util.LinkedHashSet<>();
+            LinkedHashSet<Key> toBuild = new LinkedHashSet<>();
             for (int i = 0; i < n; i++) {
                 PhysicsCapture.Instance in = list.get(i);
                 Key key = new Key(in.mesh(), in.tint(), textureSlot(in.textureView()));
@@ -115,7 +124,7 @@ final class RtPhysics {
             boolean built = !toBuild.isEmpty();
             if (built) {
                 long tb = CpuTimer.start();
-                buildBatch(cb, new java.util.ArrayList<>(toBuild));
+                buildBatch(cb, new ArrayList<>(toBuild));
                 CpuTimer.add(CpuTimer.PHYSICS_BUILD, tb);
             }
             for (int i = 0; i < n; i++) {
@@ -128,7 +137,7 @@ final class RtPhysics {
                 if (tex != EntityCapture.NO_TEXTURE) frameTextures[tex - FIRST_TEXTURE_SLOT] = in.textureView();
                 blasAddresses[count] = m.blasAddress;
                 recordAddresses[count] = m.recordsAddress;
-                org.joml.Matrix4f t = in.toCamera();
+                Matrix4f t = in.toCamera();
                 int o = count * 12;
                 transforms[o] = t.m00(); transforms[o + 1] = t.m10(); transforms[o + 2] = t.m20(); transforms[o + 3] = t.m30() + dx;
                 transforms[o + 4] = t.m01(); transforms[o + 5] = t.m11(); transforms[o + 6] = t.m21(); transforms[o + 7] = t.m31() + dy;
@@ -201,7 +210,7 @@ final class RtPhysics {
                 + String.format(", build ms: copy %.1f, sizes %.1f, alloc %.1f, create %.1f, cmd %.1f)", buildNanos[0] / 1e6, buildNanos[1] / 1e6,
                 buildNanos[2] / 1e6, buildNanos[3] / 1e6, buildNanos[4] / 1e6);
         builtSinceLog = 0;
-        java.util.Arrays.fill(buildNanos, 0L);
+        Arrays.fill(buildNanos, 0L);
         return s;
     }
 
@@ -253,7 +262,7 @@ final class RtPhysics {
         VkAccelerationStructureGeometryKHR.Buffer geometries = VkAccelerationStructureGeometryKHR.calloc(k);
         VkAccelerationStructureBuildGeometryInfoKHR.Buffer infos = VkAccelerationStructureBuildGeometryInfoKHR.calloc(k);
         VkAccelerationStructureBuildRangeInfoKHR.Buffer ranges = VkAccelerationStructureBuildRangeInfoKHR.calloc(k);
-        org.lwjgl.PointerBuffer rangePointers = MemoryUtil.memAllocPointer(k);
+        PointerBuffer rangePointers = MemoryUtil.memAllocPointer(k);
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkAccelerationStructureBuildSizesInfoKHR sizes = VkAccelerationStructureBuildSizesInfoKHR.calloc(stack).sType$Default();
             long[] scratchOffsets = new long[k], asOffsets = new long[k], asSizes = new long[k];
@@ -319,7 +328,7 @@ final class RtPhysics {
                 GpuModel m = built[i];
                 VkAccelerationStructureCreateInfoKHR ci = VkAccelerationStructureCreateInfoKHR.calloc(stack).sType$Default()
                         .buffer(batch.storage.handle()).offset(asOffsets[i]).size(asSizes[i]).type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR);
-                java.nio.LongBuffer out = stack.mallocLong(1);
+                LongBuffer out = stack.mallocLong(1);
                 RayTracing.check(vkCreateAccelerationStructureKHR(rt.vk, ci, null, out), "vkCreateAccelerationStructureKHR");
                 m.blas = out.get(0);
                 m.blasAddress = scene.asAddress(stack, m.blas);
@@ -391,7 +400,7 @@ final class RtPhysics {
             }
         }
         // slots of textures no model uses any more (e.g. after a resource reload) become free
-        java.util.Set<Integer> used = new java.util.HashSet<>();
+        Set<Integer> used = new HashSet<>();
         for (Key k : models.keySet()) used.add(k.texture());
         textureSlots.values().removeIf(slot -> !used.contains(slot));
     }

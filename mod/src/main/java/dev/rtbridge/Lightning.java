@@ -2,14 +2,17 @@ package dev.rtbridge;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.entity.state.LightningBoltRenderState;
 import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4fc;
+import org.joml.Vector4f;
 import org.lwjgl.system.MemoryUtil;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -50,7 +53,7 @@ public final class Lightning {
         int count;
 
         void add(float ax, float ay, float az, float bx, float by, float bz, float width, float brightness) {
-            if ((count + 1) * 8 > data.length) data = java.util.Arrays.copyOf(data, data.length * 2);
+            if ((count + 1) * 8 > data.length) data = Arrays.copyOf(data, data.length * 2);
             int o = count * 8;
             data[o] = ax; data[o + 1] = ay; data[o + 2] = az;
             data[o + 3] = bx; data[o + 4] = by; data[o + 5] = bz;
@@ -242,13 +245,13 @@ public final class Lightning {
         int count;
 
         void add(float x, float y, float z) {
-            if ((count + 1) * 3 > data.length) data = java.util.Arrays.copyOf(data, data.length * 2);
+            if ((count + 1) * 3 > data.length) data = Arrays.copyOf(data, data.length * 2);
             data[count * 3] = x; data[count * 3 + 1] = y; data[count * 3 + 2] = z;
             count++;
         }
 
         float[] toArray() {
-            return java.util.Arrays.copyOf(data, count * 3);
+            return Arrays.copyOf(data, count * 3);
         }
     }
 
@@ -270,7 +273,7 @@ public final class Lightning {
         float cx = (float) (cp.x - state.x), cy = (float) (cp.y - state.y), cz = (float) (cp.z - state.z);
         // one pixel at distance 1: the gbuffers draw at half the window size (the pack's quadrant)
         float pixel = 2f / (Math.max(camera.projectionMatrix.m11(), 1e-3f)
-                * Math.max(net.minecraft.client.Minecraft.getInstance().getWindow().getHeight() * 0.5f, 1f));
+                * Math.max(Minecraft.getInstance().getWindow().getHeight() * 0.5f, 1f));
         boolean branches = b.flashes == 0;
         collector.submitCustomGeometry(poseStack, RenderTypes.lightning(), (pose, vc) -> {
             Matrix4fc m = pose.pose();
@@ -311,12 +314,12 @@ public final class Lightning {
 
     // ---- the pack's sky flash (uniform rtbridgeLightning, MatrixUniformsMixin) ----------------------------
 
-    private static final org.joml.Vector4f uniform = new org.joml.Vector4f();
+    private static final Vector4f uniform = new Vector4f();
 
     /** The nearest bolt now: xyz = strike point relative to the camera, w = flash brightness (0: none). */
-    public static org.joml.Vector4f uniform() {
+    public static Vector4f uniform() {
         uniform.set(0f, 0f, 0f, 0f);
-        net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getInstance();
+        Minecraft mc = Minecraft.getInstance();
         if (mc.level == null) return uniform;
         Vec3 cp = mc.gameRenderer.mainCamera().position();
         long now = System.nanoTime();

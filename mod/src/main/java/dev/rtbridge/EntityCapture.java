@@ -3,14 +3,15 @@ package dev.rtbridge;
 import com.mojang.blaze3d.vertex.ByteBufferBuilder;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
-import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.api.vertex.VertexFormat;
 import com.mojang.renderpearl.api.vertex.VertexFormatElement;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
 import dev.rtbridge.mixin.entities.StagedDrawAccessor;
 import dev.rtbridge.mixin.entities.StagedVertexBufferAccessor;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import net.irisshaders.iris.Iris;
 import net.irisshaders.iris.shadows.ShadowRenderer;
+import net.irisshaders.iris.uniforms.SystemTimeUniforms;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.StagedVertexBuffer;
 import net.minecraft.client.renderer.rendertype.PreparedRenderType;
@@ -21,6 +22,7 @@ import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -120,7 +122,7 @@ public final class EntityCapture {
 
     /** The captured geometry of this frame's shadow pass can replace drawing it into the shadow map. */
     public static boolean capturedThisFrame() {
-        return !failed && lastCaptureFrame == net.irisshaders.iris.uniforms.SystemTimeUniforms.COUNTER.getAsInt();
+        return !failed && lastCaptureFrame == SystemTimeUniforms.COUNTER.getAsInt();
     }
 
     /** The latest captured frame (ownership passes to the caller), or null. */
@@ -228,10 +230,10 @@ public final class EntityCapture {
             }
         }
         frame.quadCount = quad;
-        frame.textureViews = java.util.Arrays.copyOf(textures, textureCount);
+        frame.textureViews = Arrays.copyOf(textures, textureCount);
         if (latest != null) latest.free();
         latest = frame;
-        lastCaptureFrame = net.irisshaders.iris.uniforms.SystemTimeUniforms.COUNTER.getAsInt();
+        lastCaptureFrame = SystemTimeUniforms.COUNTER.getAsInt();
         if (!loggedFirst && quad > 0) {
             loggedFirst = true;
             RTBridge.LOGGER.info("[RTBridge] Ray tracing: entities from the shadow pass ({} quads, {} textures; bounds {} {} {} .. {} {} {} around the camera)",
@@ -268,10 +270,10 @@ public final class EntityCapture {
      * CPU cost of the frame in forests and towns.
      */
     public static boolean inShadowRange(Entity entity, double camX, double camY, double camZ) {
-        int frame = net.irisshaders.iris.uniforms.SystemTimeUniforms.COUNTER.getAsInt();
+        int frame = SystemTimeUniforms.COUNTER.getAsInt();
         if (frame != rangeFrame) {
             rangeFrame = frame;
-            float d = packOption("ENTITY_SHADOW_DISTANCE", 0f);
+            float d = PackOptions.number("ENTITY_SHADOW_DISTANCE", 0f);
             rangeSq = d > 0f ? (double) d * d : Double.POSITIVE_INFINITY;
             if (d != loggedRange) {
                 loggedRange = d;
@@ -279,15 +281,5 @@ public final class EntityCapture {
             }
         }
         return rangeSq == Double.POSITIVE_INFINITY || entity.distanceToSqr(camX, camY, camZ) <= rangeSq;
-    }
-
-    private static float packOption(String name, float fallback) {
-        try {
-            return net.irisshaders.iris.Iris.getCurrentPack()
-                    .map(pack -> Float.parseFloat(pack.getShaderPackOptions().getOptionValues().getStringValueOrDefault(name).trim()))
-                    .orElse(fallback);
-        } catch (RuntimeException e) {
-            return fallback;
-        }
     }
 }

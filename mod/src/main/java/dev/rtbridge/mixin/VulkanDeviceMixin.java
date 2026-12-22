@@ -5,7 +5,9 @@ import com.mojang.renderpearl.backend.vulkan.VulkanInstance;
 import com.mojang.renderpearl.backend.vulkan.VulkanPhysicalDevice;
 import com.mojang.renderpearl.backend.vulkan.checkpoints.CheckpointExtension;
 import com.mojang.renderpearl.backend.vulkan.init.FeatureSet;
+import dev.rtbridge.GpuProfiler;
 import dev.rtbridge.RTBridge;
+import dev.rtbridge.RayTracing;
 import org.lwjgl.vulkan.VkDevice;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -18,16 +20,16 @@ abstract class VulkanDeviceMixin {
     private void rtBridge$onCreated(VulkanInstance instance, VulkanPhysicalDevice physicalDevice, FeatureSet features,
                                     VkDevice vkDevice, long vma, CheckpointExtension checkpoints, CallbackInfo ci) {
         RTBridge.onDeviceCreated((VulkanDevice) (Object) this, physicalDevice);
-        dev.rtbridge.RTBridge.hdrOnDeviceCreated((VulkanDevice) (Object) this);
-        dev.rtbridge.RayTracing.onDeviceCreated((VulkanDevice) (Object) this);
-        dev.rtbridge.GpuProfiler.onDeviceCreated((VulkanDevice) (Object) this);
+        RTBridge.hdrOnDeviceCreated((VulkanDevice) (Object) this);
+        RayTracing.onDeviceCreated((VulkanDevice) (Object) this);
+        GpuProfiler.onDeviceCreated((VulkanDevice) (Object) this);
     }
 
     @Inject(method = "close", at = @At("HEAD"))
     private void rtBridge$onClose(CallbackInfo ci) {
-        dev.rtbridge.GpuProfiler.onDeviceClosing();
-        dev.rtbridge.RTBridge.hdrOnDeviceClosing();
-        dev.rtbridge.RayTracing.onDeviceClosing();
+        GpuProfiler.onDeviceClosing();
+        RTBridge.hdrOnDeviceClosing();
+        RayTracing.onDeviceClosing();
         RTBridge.onDeviceClosing((VulkanDevice) (Object) this);
     }
 }

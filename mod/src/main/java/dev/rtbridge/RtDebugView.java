@@ -15,7 +15,6 @@ import org.lwjgl.vulkan.*;
 import java.nio.ByteBuffer;
 import java.nio.LongBuffer;
 
-import static org.lwjgl.util.shaderc.Shaderc.*;
 import static org.lwjgl.util.vma.Vma.*;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 import static org.lwjgl.vulkan.VK10.*;
@@ -148,34 +147,14 @@ final class RtDebugView {
     }
 
     private static ByteBuffer compile(boolean positionFetch) {
-        long compiler = shaderc_compiler_initialize();
-        long options = shaderc_compile_options_initialize();
+        String file = "rtbridge_rt_debug.comp", what = "ray tracing debug shader";
+        if (!positionFetch) return GlslCompiler.compute(SHADER, file, what);
         try {
-            shaderc_compile_options_set_target_env(options, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
-            shaderc_compile_options_set_target_spirv(options, shaderc_spirv_version_1_5);
-            shaderc_compile_options_set_optimization_level(options, shaderc_optimization_level_performance);
-            if (positionFetch) shaderc_compile_options_add_macro_definition(options, "POSITION_FETCH", "1");
-            long result = shaderc_compile_into_spv(compiler, SHADER, shaderc_compute_shader, "rtbridge_rt_debug.comp", "main", options);
-            try {
-                if (shaderc_result_get_compilation_status(result) != shaderc_compilation_status_success) {
-                    String error = shaderc_result_get_error_message(result);
-                    if (positionFetch) {
-                        RTBridge.LOGGER.warn("[RTBridge] Ray tracing debug shader without triangle positions ({})", error);
-                        RayTracing.positionFetch = false;
-                        return compile(false);
-                    }
-                    throw new IllegalStateException("ray tracing debug shader: " + error);
-                }
-                ByteBuffer bytes = shaderc_result_get_bytes(result);
-                ByteBuffer copy = MemoryUtil.memAlloc(bytes.remaining());
-                copy.put(bytes).flip();
-                return copy;
-            } finally {
-                shaderc_result_release(result);
-            }
-        } finally {
-            shaderc_compile_options_release(options);
-            shaderc_compiler_release(compiler);
+            return GlslCompiler.compute(SHADER, file, what, "POSITION_FETCH", "1");
+        } catch (IllegalStateException e) {
+            RTBridge.LOGGER.warn("[RTBridge] Ray tracing debug shader without triangle positions ({})", e.getMessage());
+            RayTracing.positionFetch = false;
+            return compile(false);
         }
     }
 

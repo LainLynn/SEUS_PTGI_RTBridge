@@ -5,11 +5,11 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
-import dev.rtbridge.RTBridge;
-import dev.rtbridge.PhysicsModCompat;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.util.TextureViewAndSampler;
+import dev.rtbridge.PhysicsModCompat;
+import dev.rtbridge.RTBridge;
 import net.irisshaders.iris.gl.sampler.GlSampler;
 import net.irisshaders.iris.gl.sampler.SamplerHolder;
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
@@ -23,6 +23,8 @@ import org.spongepowered.asm.mixin.injection.At;
 
 import java.nio.ByteBuffer;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Iris binds a program's uniform blocks by name from the uniform buffers the draw supplies and throws if one is
@@ -42,7 +44,7 @@ abstract class ExtendedShaderMixin {
     @Unique
     private static boolean rtBridge$loggedRealData;
     @Unique
-    private static final java.util.Set<String> rtBridge$loggedTextures = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static final Set<String> rtBridge$loggedTextures = ConcurrentHashMap.newKeySet();
 
     /**
      * Physics Mod's ripple (2D) and foam (3D) textures for the patched pack's water program, taken from the draw like

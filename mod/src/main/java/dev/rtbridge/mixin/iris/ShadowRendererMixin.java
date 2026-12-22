@@ -2,11 +2,22 @@ package dev.rtbridge.mixin.iris;
 
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.renderpearl.api.commands.RenderPass;
+import com.mojang.renderpearl.api.textures.GpuSampler;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
 import dev.rtbridge.EntityCapture;
 import dev.rtbridge.GpuProfiler;
 import dev.rtbridge.RayTracing;
+import net.irisshaders.iris.mixin.LevelRendererAccessor;
 import net.irisshaders.iris.shadows.ShadowRenderTargets;
 import net.irisshaders.iris.shadows.ShadowRenderer;
+import net.minecraft.client.renderer.chunk.ChunkSectionLayerGroup;
+import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
+import net.minecraft.client.renderer.culling.Frustum;
+import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
+import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
+import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -59,11 +70,11 @@ abstract class ShadowRendererMixin {
 
     @WrapOperation(method = "renderShadowPass", require = 0, at = @At(value = "INVOKE",
             target = "Lnet/minecraft/client/renderer/chunk/ChunkSectionsToRender;renderGroup(Lnet/minecraft/client/renderer/chunk/ChunkSectionLayerGroup;Lcom/mojang/renderpearl/api/commands/RenderPass;Lcom/mojang/renderpearl/api/textures/GpuSampler;Lcom/mojang/renderpearl/api/textures/GpuTextureView;Z)V"))
-    private void rtBridge$skipTerrain(net.minecraft.client.renderer.chunk.ChunkSectionsToRender sections,
-                                      net.minecraft.client.renderer.chunk.ChunkSectionLayerGroup group,
-                                      com.mojang.renderpearl.api.commands.RenderPass pass,
-                                      com.mojang.renderpearl.api.textures.GpuSampler sampler,
-                                      com.mojang.renderpearl.api.textures.GpuTextureView view, boolean flag, Operation<Void> original) {
+    private void rtBridge$skipTerrain(ChunkSectionsToRender sections,
+                                      ChunkSectionLayerGroup group,
+                                      RenderPass pass,
+                                      GpuSampler sampler,
+                                      GpuTextureView view, boolean flag, Operation<Void> original) {
         if (!RayTracing.replacesShadowPass()) original.call(sections, group, pass, sampler, view, flag);
     }
 
@@ -74,10 +85,10 @@ abstract class ShadowRendererMixin {
      */
     @WrapOperation(method = "renderShadowPass", require = 0, at = @At(value = "INVOKE",
             target = "Lnet/irisshaders/iris/shadows/ShadowRenderer;renderEntities(Lnet/irisshaders/iris/mixin/LevelRendererAccessor;Lnet/minecraft/client/renderer/entity/EntityRenderDispatcher;Lcom/mojang/blaze3d/vertex/PoseStack;FLnet/minecraft/client/renderer/culling/Frustum;DDD)I"))
-    private int rtBridge$entities(ShadowRenderer self, net.irisshaders.iris.mixin.LevelRendererAccessor level,
-                                  net.minecraft.client.renderer.entity.EntityRenderDispatcher dispatcher,
-                                  com.mojang.blaze3d.vertex.PoseStack pose, float tickDelta,
-                                  net.minecraft.client.renderer.culling.Frustum frustum, double x, double y, double z,
+    private int rtBridge$entities(ShadowRenderer self, LevelRendererAccessor level,
+                                  EntityRenderDispatcher dispatcher,
+                                  PoseStack pose, float tickDelta,
+                                  Frustum frustum, double x, double y, double z,
                                   Operation<Integer> original) {
         EntityCapture.setCamera(x, y, z);
         return original.call(self, level, dispatcher, pose, tickDelta, frustum, x, y, z);
@@ -86,9 +97,9 @@ abstract class ShadowRendererMixin {
     /** The pack's ENTITY_SHADOW_DISTANCE: entities beyond it are not built for the shadow pass (nor the RT scene). */
     @WrapOperation(method = "extractVisibleEntities", require = 0, at = @At(value = "INVOKE",
             target = "Lnet/minecraft/client/renderer/entity/EntityRenderDispatcher;shouldRender(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/client/renderer/culling/Frustum;DDDF)Z"))
-    private boolean rtBridge$entityShadowDistance(net.minecraft.client.renderer.entity.EntityRenderDispatcher dispatcher,
-                                                  net.minecraft.world.entity.Entity entity,
-                                                  net.minecraft.client.renderer.culling.Frustum frustum,
+    private boolean rtBridge$entityShadowDistance(EntityRenderDispatcher dispatcher,
+                                                  Entity entity,
+                                                  Frustum frustum,
                                                   double camX, double camY, double camZ, float partialTick,
                                                   Operation<Boolean> original) {
         return EntityCapture.inShadowRange(entity, camX, camY, camZ)
@@ -109,8 +120,8 @@ abstract class ShadowRendererMixin {
 
     @WrapOperation(method = "renderShadowPass", require = 0, at = @At(value = "INVOKE",
             target = "Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher;renderAllFeatures(Lcom/mojang/renderpearl/api/commands/RenderPass;Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher$PreparedFrame;)V"))
-    private void rtBridge$skipEntityDraws(com.mojang.renderpearl.api.commands.RenderPass pass,
-                                          net.minecraft.client.renderer.feature.FeatureRenderDispatcher.PreparedFrame frame,
+    private void rtBridge$skipEntityDraws(RenderPass pass,
+                                          FeatureRenderDispatcher.PreparedFrame frame,
                                           Operation<Void> original) {
         if (!(RayTracing.replacesShadowPass() && EntityCapture.capturedThisFrame())) original.call(pass, frame);
     }

@@ -5,8 +5,12 @@ import java.io.Reader;
 import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.FileTime;
 import java.util.Properties;
+import java.util.regex.Matcher;
+import net.irisshaders.iris.Iris;
+import net.minecraft.client.Minecraft;
 
 /** rtbridge/config.properties, re-read automatically when the file changes (no restart needed). */
 final class DlssConfig {
@@ -255,7 +259,7 @@ final class DlssConfig {
             Files.createDirectories(file.getParent());
             Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
             Files.writeString(tmp, text);
-            Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             lastCheck = 0; // pick the change up on the next refresh (resets DLSS history once, like a manual edit)
         } catch (IOException e) {
             RTBridge.LOGGER.warn("[RTBridge] Could not save {}: {}", file, e.toString());
@@ -382,9 +386,9 @@ final class DlssConfig {
             generation++;
             // HDR: the pack's tone mapping uses peak / paper white (RTBRIDGE_HDR_RATIO): reload it on a change.
             if (generation > 1 && ((hdrRatioChanged && Hdr.packHdr()) || (fireflyChanged && rayTracing != 0))) {
-                net.minecraft.client.Minecraft.getInstance().schedule(() -> { // queued: execute() runs at once on the render thread, mid-frame
+                Minecraft.getInstance().schedule(() -> { // queued: execute() runs at once on the render thread, mid-frame
                     try {
-                        net.irisshaders.iris.Iris.reload();
+                        Iris.reload();
                     } catch (Exception e) {
                         RTBridge.LOGGER.warn("[RTBridge] Shader pack reload after an HDR brightness or firefly clamp change failed: {}", e.toString());
                     }
@@ -392,9 +396,9 @@ final class DlssConfig {
             }
             // The pack's RT options are compiled in only while ray tracing is on (RTBRIDGE_RT): reload it on a switch.
             if (generation > 1 && rtWasOn != (rayTracing != 0)) {
-                net.minecraft.client.Minecraft.getInstance().schedule(() -> { // queued: execute() runs at once on the render thread, mid-frame
+                Minecraft.getInstance().schedule(() -> { // queued: execute() runs at once on the render thread, mid-frame
                     try {
-                        net.irisshaders.iris.Iris.reload();
+                        Iris.reload();
                     } catch (Exception e) {
                         RTBridge.LOGGER.warn("[RTBridge] Shader pack reload after the rayTracing switch failed: {}", e.toString());
                     }
@@ -435,7 +439,7 @@ final class DlssConfig {
     }
 
     private static String setLine(String text, String key, String value) {
-        return text.replaceFirst("(?m)^" + key + "=.*$", java.util.regex.Matcher.quoteReplacement(key + "=" + value));
+        return text.replaceFirst("(?m)^" + key + "=.*$", Matcher.quoteReplacement(key + "=" + value));
     }
 
     int generation() {

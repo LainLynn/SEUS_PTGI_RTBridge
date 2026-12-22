@@ -6,6 +6,7 @@ import com.mojang.renderpearl.backend.vulkan.VulkanBackend;
 import com.mojang.renderpearl.backend.vulkan.VulkanPhysicalDevice;
 import com.mojang.renderpearl.backend.vulkan.init.FeatureSet;
 import dev.rtbridge.RTBridge;
+import dev.rtbridge.RayTracing;
 import it.unimi.dsi.fastutil.ints.Int2IntMap;
 import org.lwjgl.vulkan.VkDevice;
 import org.spongepowered.asm.mixin.Mixin;
@@ -20,7 +21,7 @@ abstract class VulkanBackendMixin {
                     target = "Lcom/mojang/renderpearl/backend/vulkan/VulkanBackend;createDevice(Lcom/mojang/renderpearl/backend/vulkan/init/FeatureSet;Lcom/mojang/renderpearl/backend/vulkan/VulkanPhysicalDevice;)Lorg/lwjgl/vulkan/VkDevice;"))
     private VkDevice rtBridge$addDlssDeviceFeatures(FeatureSet features, VulkanPhysicalDevice physicalDevice,
                                                     Operation<VkDevice> original) {
-        return original.call(dev.rtbridge.RayTracing.extendDeviceFeatures(RTBridge.extendDeviceFeatures(features, physicalDevice), physicalDevice), physicalDevice);
+        return original.call(RayTracing.extendDeviceFeatures(RTBridge.extendDeviceFeatures(features, physicalDevice), physicalDevice), physicalDevice);
     }
 
     /** One extra graphics-family queue for the Frame Generation present thread. */

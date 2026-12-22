@@ -2,6 +2,8 @@ package dev.rtbridge;
 
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import net.irisshaders.iris.Iris;
+import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
 import org.lwjgl.system.MemoryUtil;
 
 import java.io.InputStream;
@@ -40,8 +42,8 @@ public final class StarSky {
 
     private static GpuBuffer packBuffer() {
         try {
-            if (net.irisshaders.iris.Iris.getPipelineManager().getPipelineNullable()
-                    instanceof net.irisshaders.iris.pipeline.IrisRenderingPipeline pipeline && pipeline.getStorageBuffers() != null) {
+            if (Iris.getPipelineManager().getPipelineNullable()
+                    instanceof IrisRenderingPipeline pipeline && pipeline.getStorageBuffers() != null) {
                 var ssbo = pipeline.getStorageBuffers().getBuffer(PACK_BUFFER);
                 if (ssbo != null) return ssbo.buffer();
             }

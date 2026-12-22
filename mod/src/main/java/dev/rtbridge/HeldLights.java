@@ -24,9 +24,11 @@ import org.joml.Vector3fc;
 import org.lwjgl.system.MemoryUtil;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.WeakHashMap;
 
 /**
  * Light sources held by the player and by other mobs / players (torches, lanterns, glowstone, lava buckets...): each
@@ -160,7 +162,7 @@ public final class HeldLights {
     }
 
     private static final MeshGlow NO_GLOW = new MeshGlow(0, 0, 0, null);
-    private static final Map<PhysicsCapture.Mesh, MeshGlow> meshGlows = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    private static final Map<PhysicsCapture.Mesh, MeshGlow> meshGlows = Collections.synchronizedMap(new WeakHashMap<>());
     private static List<GlowSprite> glowSprites;
     private static Object glowSpritesFor;
 

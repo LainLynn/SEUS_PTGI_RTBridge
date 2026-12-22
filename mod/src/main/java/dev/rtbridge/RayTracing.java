@@ -1,32 +1,61 @@
 package dev.rtbridge;
 
+import com.mojang.renderpearl.api.textures.GpuTexture;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
+import com.mojang.renderpearl.backend.vulkan.VulkanConst;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.mojang.renderpearl.backend.vulkan.VulkanFeatureSets;
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture;
 import com.mojang.renderpearl.backend.vulkan.VulkanPhysicalDevice;
 import com.mojang.renderpearl.backend.vulkan.init.FeatureSet;
 import com.mojang.renderpearl.backend.vulkan.init.VulkanFeature;
 import com.mojang.renderpearl.backend.vulkan.init.VulkanPNextStruct;
 import dev.rtbridge.mixin.VulkanCommandEncoderAccessor;
+import net.irisshaders.iris.targets.RenderTargets;
+import net.irisshaders.iris.uniforms.SystemTimeUniforms;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.util.vma.VmaAllocationCreateInfo;
 import org.lwjgl.util.vma.VmaAllocationInfo;
 import org.lwjgl.util.vma.VmaAllocatorCreateInfo;
 import org.lwjgl.util.vma.VmaVulkanFunctions;
+import org.lwjgl.vulkan.VK10;
+import org.lwjgl.vulkan.VK12;
+import org.lwjgl.vulkan.VkBufferCopy;
 import org.lwjgl.vulkan.VkBufferCreateInfo;
 import org.lwjgl.vulkan.VkBufferDeviceAddressInfo;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDevice;
+import org.lwjgl.vulkan.VkImageViewCreateInfo;
 import org.lwjgl.vulkan.VkPhysicalDeviceAccelerationStructureFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceAccelerationStructurePropertiesKHR;
+import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties;
+import org.lwjgl.vulkan.VkPhysicalDeviceOpacityMicromapFeaturesEXT;
+import org.lwjgl.vulkan.VkPhysicalDeviceOpacityMicromapPropertiesEXT;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties2;
 import org.lwjgl.vulkan.VkPhysicalDeviceRayQueryFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR;
+import org.lwjgl.vulkan.VkSemaphoreWaitInfo;
 
+import java.nio.ByteBuffer;
+import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import static org.lwjgl.util.vma.Vma.*;
 import static org.lwjgl.vulkan.VK10.*;
@@ -48,7 +77,7 @@ public final class RayTracing {
     private static final VulkanPNextStruct RAY_QUERY_FEATURES = new VulkanPNextStruct(VkPhysicalDeviceRayQueryFeaturesKHR.class);
     private static final VulkanPNextStruct POSITION_FETCH_FEATURES = new VulkanPNextStruct(VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR.class);
     private static final String OPACITY_MICROMAP_EXTENSION = "VK_EXT_opacity_micromap";
-    private static final VulkanPNextStruct OPACITY_MICROMAP_FEATURES = new VulkanPNextStruct(org.lwjgl.vulkan.VkPhysicalDeviceOpacityMicromapFeaturesEXT.class);
+    private static final VulkanPNextStruct OPACITY_MICROMAP_FEATURES = new VulkanPNextStruct(VkPhysicalDeviceOpacityMicromapFeaturesEXT.class);
 
     /** The extensions were requested at device creation (config was on/debug and the GPU has them). */
     private static boolean requested;
@@ -66,17 +95,17 @@ public final class RayTracing {
     private final ArrayDeque<Retired> retired = new ArrayDeque<>();
     final RtScene scene;
     private RtDebugView debugView;
-    private RtShadowPass shadowPass;
-    private boolean shadowPassFailed;
-    private RtGiPass giPass, reflectionPass, cachePass;
-    private boolean giPassFailed, reflectionPassFailed, cachePassFailed;
-    private RtShadowPass godrayPass;
-    private boolean godrayPassFailed, loggedShadowSkip;
-    private RtRainPass rainPass;
-    private boolean rainPassFailed;
-    /** The snow & rain fog lit by the lights around (RtGiPass.MODE_LIT_HAZE, after the rain pass). */
-    private RtGiPass litHazePass;
-    private boolean litHazePassFailed;
+    // The RT passes. The comments: what the pack does without them.
+    private final Pass<RtGiPass> gi = giPass("GI", "RT GI rays", RtGiPass.MODE_GI); // deferred1 walks its voxels
+    private final Pass<RtGiPass> reflections = giPass("reflections", "RT reflection rays", RtGiPass.MODE_REFLECTIONS); // so does composite1
+    private final Pass<RtGiPass> lightCache = giPass("light cache", "RT light cache rays", RtGiPass.MODE_LIGHT_CACHE); // so does deferred2
+    private final Pass<RtShadowPass> shadows = new Pass<>("shadows", "RT sun shadow rays", () -> new RtShadowPass(this, false), RtShadowPass::destroy); // shadow map
+    private final Pass<RtShadowPass> godRays = new Pass<>("god rays", "RT god rays", () -> new RtShadowPass(this, true), RtShadowPass::destroy); // shadow map
+    private final Pass<RtRainPass> rain = new Pass<>("rain", "RT rain", () -> new RtRainPass(this), RtRainPass::destroy); // no rain
+    /** The snow & rain fog lit by the lights around, after the rain pass. */
+    private final Pass<RtGiPass> litHaze = giPass("lit haze", "RT lit haze", RtGiPass.MODE_LIT_HAZE); // fog without the lights' glow
+    private final List<Pass<?>> passes = List.of(gi, reflections, lightCache, shadows, godRays, rain, litHaze);
+    private boolean loggedShadowSkip;
     private boolean failed;
     private boolean updatedThisFrame;
 
@@ -89,12 +118,12 @@ public final class RayTracing {
     // which is slow from system memory). Bytes alive now: [0] in VRAM (resizable BAR), [1] in system memory; storage
     // buffers (the records shaders read) and everything else (per-frame inputs, uniforms) separately.
     private final long[] hostStorageBytes = new long[2], hostOtherBytes = new long[2];
-    private final Set<Integer> loggedSystemMemory = new java.util.HashSet<>();
+    private final Set<Integer> loggedSystemMemory = new HashSet<>();
 
     // Reused short-lived buffers (per-frame BLAS / TLAS inputs, scratch): creating and freeing a few MB of buffers
     // every frame cost about a millisecond of CPU time per frame and caused hitches. Keyed by usage (+ host bit).
-    private final java.util.Map<Integer, ArrayDeque<Buffer>> pool = new java.util.HashMap<>();
-    private final java.util.Map<Buffer, Long> pooledSince = new java.util.IdentityHashMap<>();
+    private final Map<Integer, ArrayDeque<Buffer>> pool = new HashMap<>();
+    private final Map<Buffer, Long> pooledSince = new IdentityHashMap<>();
     private static final int POOL_PER_KIND = 12;
     private static final long POOL_MIN_SIZE = 64 * 1024, POOL_IDLE_FRAMES = 600;
     private long poolFrame;
@@ -132,8 +161,8 @@ public final class RayTracing {
             }
             int maxLevel;
             try (MemoryStack stack = MemoryStack.stackPush()) {
-                org.lwjgl.vulkan.VkPhysicalDeviceOpacityMicromapPropertiesEXT ommProps =
-                        org.lwjgl.vulkan.VkPhysicalDeviceOpacityMicromapPropertiesEXT.calloc(stack).sType$Default();
+                VkPhysicalDeviceOpacityMicromapPropertiesEXT ommProps =
+                        VkPhysicalDeviceOpacityMicromapPropertiesEXT.calloc(stack).sType$Default();
                 vkGetPhysicalDeviceProperties2(vk.getPhysicalDevice(), VkPhysicalDeviceProperties2.calloc(stack).sType$Default().pNext(ommProps.address()));
                 maxLevel = ommProps.maxOpacity4StateSubdivisionLevel();
             }
@@ -246,14 +275,14 @@ public final class RayTracing {
         RayTracing rt = active();
         if (rt == null) return;
         rt.guard(() -> {
-            var encoder = (com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder) rt.device.createCommandEncoder();
+            var encoder = (VulkanCommandEncoder) rt.device.createCommandEncoder();
             var access = (VulkanCommandEncoderAccessor) encoder;
             encoder.submit();
             long submitted = access.rtBridge$currentSubmitIndex() - 1;
             try (MemoryStack stack = MemoryStack.stackPush()) {
-                org.lwjgl.vulkan.VkSemaphoreWaitInfo wait = org.lwjgl.vulkan.VkSemaphoreWaitInfo.calloc(stack).sType$Default()
+                VkSemaphoreWaitInfo wait = VkSemaphoreWaitInfo.calloc(stack).sType$Default()
                         .semaphoreCount(1).pSemaphores(stack.longs(access.rtBridge$submitSemaphore())).pValues(stack.longs(submitted));
-                check(org.lwjgl.vulkan.VK12.vkWaitSemaphores(rt.vk, wait, 5_000_000_000L), "vkWaitSemaphores");
+                check(VK12.vkWaitSemaphores(rt.vk, wait, 5_000_000_000L), "vkWaitSemaphores");
             }
             access.rtBridge$destroyQueue().close(); // everything queued is from finished submits now
             HashCache.requestClear();
@@ -271,7 +300,7 @@ public final class RayTracing {
     // ---- Sodium hooks (render thread) -----------------------------------------------------------------
 
     /** Sodium is about to upload a rebuilt section: solid + cutout vertex data, or none if the section is empty. */
-    public static void onSectionMesh(int sx, int sy, int sz, java.nio.ByteBuffer[] meshes, int[] vertexCounts) {
+    public static void onSectionMesh(int sx, int sy, int sz, ByteBuffer[] meshes, int[] vertexCounts) {
         RayTracing rt = active();
         if (rt != null) rt.guard(() -> rt.scene.updateSection(sx, sy, sz, meshes, vertexCounts));
     }
@@ -293,121 +322,79 @@ public final class RayTracing {
      * After every Iris deferred/composite pass: the patched pack's deferred3 (writes colortex5, 7, 12) is followed by
      * the ray traced shadow pass, which needs this frame's scene, so the scene is brought up to date here first.
      */
-    public static void afterCompositePass(net.irisshaders.iris.targets.RenderTargets targets,
-                                          java.util.List<com.mojang.renderpearl.api.textures.GpuTextureView> outputs, String programName) {
+    public static void afterCompositePass(RenderTargets targets,
+                                          List<GpuTextureView> outputs, String programName) {
         RayTracing rt = active();
         if (rt == null || outputs == null) return;
+        GpuTexture depth = targets.getDepthTexture(), noHand = targets.getDepthTextureNoHand();
         // The patched pack's passes, by program name and outputs (Iris hands the outputs over in index order).
-        if ("deferred".equals(programName) && !rt.giPassFailed && DlssFrame.matchesAnyOrder(targets, outputs, RtGiPass.PASS_OUTPUTS)) {
-            rt.guard(() -> {
-                GpuProfiler.mark("RT scene update (BLAS builds, TLAS)");
-                if (!rt.updatedThisFrame) rt.update();
-                GpuProfiler.mark("RT GI rays");
-                try {
-                    if (rt.giPass == null) rt.giPass = new RtGiPass(rt, RtGiPass.MODE_GI);
-                } catch (RuntimeException e) {
-                    rt.giPassFailed = true; // the pack's deferred1 falls back to its voxel walk
-                    RTBridge.LOGGER.error("[RTBridge] Ray traced GI unavailable", e);
-                    return;
-                }
-                rt.giPass.run(rt.commandBuffer(), rt.scene, hitBuffers(targets, outputs), targets.getDepthTexture(),
-                        targets.getDepthTexture(), targets.getDepthTextureNoHand(), DlssFrame.recentlyEvaluated());
-            });
-            return;
-        }
-        if ("composite".equals(programName) && !rt.reflectionPassFailed
-                && DlssFrame.matchesAnyOrder(targets, outputs, RtGiPass.REFLECTION_PASS_OUTPUTS)) {
-            rt.guard(() -> {
-                if (!rt.updatedThisFrame) rt.update();
-                GpuProfiler.mark("RT reflection rays");
-                try {
-                    if (rt.reflectionPass == null) rt.reflectionPass = new RtGiPass(rt, RtGiPass.MODE_REFLECTIONS);
-                } catch (RuntimeException e) {
-                    rt.reflectionPassFailed = true; // the pack's composite1 falls back to its voxel walk
-                    RTBridge.LOGGER.error("[RTBridge] Ray traced reflections unavailable", e);
-                    return;
-                }
-                // (after water and glass: the hand test compares the pre-translucent depth, which has the hand)
-                rt.reflectionPass.run(rt.commandBuffer(), rt.scene, hitBuffers(targets, outputs), targets.getDepthTexture(),
-                        targets.getDepthTextureNoTranslucents(), targets.getDepthTextureNoHand(), DlssFrame.recentlyEvaluated());
-            });
-            return;
-        }
-        if ("deferred1".equals(programName) && !rt.cachePassFailed
-                && DlssFrame.matchesAnyOrder(targets, outputs, RtGiPass.CACHE_PASS_OUTPUTS)) {
-            rt.guard(() -> {
-                if (!rt.updatedThisFrame) rt.update();
-                GpuProfiler.mark("RT light cache rays");
-                try {
-                    if (rt.cachePass == null) rt.cachePass = new RtGiPass(rt, RtGiPass.MODE_LIGHT_CACHE);
-                } catch (RuntimeException e) {
-                    rt.cachePassFailed = true; // deferred2 falls back to its voxel walk
-                    RTBridge.LOGGER.error("[RTBridge] Ray traced light cache unavailable", e);
-                    return;
-                }
-                rt.cachePass.run(rt.commandBuffer(), rt.scene, hitBuffers(targets, outputs), targets.getDepthTexture(),
-                        targets.getDepthTexture(), targets.getDepthTextureNoHand(), DlssFrame.recentlyEvaluated());
-            });
-            return;
-        }
-        if ("composite4".equals(programName) && DlssFrame.matchesAnyOrder(targets, outputs, RtShadowPass.GODRAY_PASS_OUTPUTS)) {
-            com.mojang.renderpearl.api.textures.GpuTextureView view12 = null;
+        if ("deferred".equals(programName) && DlssFrame.matchesAnyOrder(targets, outputs, RtGiPass.PASS_OUTPUTS)) {
+            rt.run(rt.gi, (pass, cb) -> pass.run(cb, rt.scene, hitBuffers(targets, outputs), depth, depth, noHand, DlssFrame.recentlyEvaluated()));
+        } else if ("composite".equals(programName) && DlssFrame.matchesAnyOrder(targets, outputs, RtGiPass.REFLECTION_PASS_OUTPUTS)) {
+            // (after water and glass: the hand test compares the pre-translucent depth, which has the hand)
+            rt.run(rt.reflections, (pass, cb) -> pass.run(cb, rt.scene, hitBuffers(targets, outputs), depth,
+                    targets.getDepthTextureNoTranslucents(), noHand, DlssFrame.recentlyEvaluated()));
+        } else if ("deferred1".equals(programName) && DlssFrame.matchesAnyOrder(targets, outputs, RtGiPass.CACHE_PASS_OUTPUTS)) {
+            rt.run(rt.lightCache, (pass, cb) -> pass.run(cb, rt.scene, hitBuffers(targets, outputs), depth, depth, noHand, DlssFrame.recentlyEvaluated()));
+        } else if ("composite4".equals(programName) && DlssFrame.matchesAnyOrder(targets, outputs, RtShadowPass.GODRAY_PASS_OUTPUTS)) {
+            GpuTextureView view12 = null;
             for (var view : outputs) if (DlssFrame.colortexIndexOf(targets, view) == 12) view12 = view;
-            final com.mojang.renderpearl.api.textures.GpuTextureView out12 = view12;
-            if (!rt.godrayPassFailed) rt.guard(() -> {
-                if (!rt.updatedThisFrame) rt.update();
-                GpuProfiler.mark("RT god rays");
-                try {
-                    if (rt.godrayPass == null) rt.godrayPass = new RtShadowPass(rt, true);
-                } catch (RuntimeException e) {
-                    rt.godrayPassFailed = true; // composite5 falls back to the shadow map
-                    RTBridge.LOGGER.error("[RTBridge] Ray traced god rays unavailable", e);
-                    return;
-                }
-                rt.godrayPass.run(rt.commandBuffer(), rt.scene, out12, targets.getDepthTexture(), targets.getDepthTextureNoHand(), DlssFrame.recentlyEvaluated());
-            });
-            if (!rt.rainPassFailed) rt.guard(() -> {
-                if (!rt.updatedThisFrame) rt.update();
-                GpuProfiler.mark("RT rain");
-                try {
-                    if (rt.rainPass == null) rt.rainPass = new RtRainPass(rt);
-                } catch (RuntimeException e) {
-                    rt.rainPassFailed = true; // composite5 draws no rain
-                    RTBridge.LOGGER.error("[RTBridge] Ray traced rain unavailable", e);
-                    return;
-                }
-                rt.rainPass.run(rt.commandBuffer(), rt.scene, out12, targets.getDepthTexture(), targets.getDepthTextureNoTranslucents(), DlssFrame.recentlyEvaluated());
-            });
-            if (!rt.litHazePassFailed) rt.guard(() -> {
-                if (!rt.updatedThisFrame) rt.update();
-                GpuProfiler.mark("RT lit haze");
-                try {
-                    if (rt.litHazePass == null) rt.litHazePass = new RtGiPass(rt, RtGiPass.MODE_LIT_HAZE);
-                } catch (RuntimeException e) {
-                    rt.litHazePassFailed = true; // composite5's fog without the lights' glow
-                    RTBridge.LOGGER.error("[RTBridge] Ray traced lit haze unavailable", e);
-                    return;
-                }
-                rt.litHazePass.runLitHaze(rt.commandBuffer(), rt.scene, out12, targets.getDepthTexture(), DlssFrame.recentlyEvaluated());
-            });
-            return;
+            final GpuTextureView out12 = view12;
+            rt.run(rt.godRays, (pass, cb) -> pass.run(cb, rt.scene, out12, depth, noHand, DlssFrame.recentlyEvaluated()));
+            rt.run(rt.rain, (pass, cb) -> pass.run(cb, rt.scene, out12, depth, targets.getDepthTextureNoTranslucents(), DlssFrame.recentlyEvaluated()));
+            rt.run(rt.litHaze, (pass, cb) -> pass.runLitHaze(cb, rt.scene, out12, depth, DlssFrame.recentlyEvaluated()));
+        } else if (outputs.size() == RtShadowPass.PASS_OUTPUTS.length && DlssFrame.matches(targets, outputs, RtShadowPass.PASS_OUTPUTS)) {
+            if (skyDimension()) rt.run(rt.shadows, (pass, cb) -> pass.run(cb, rt.scene, outputs.get(2), depth, noHand, DlssFrame.recentlyEvaluated()));
+            else rt.guard(rt::updateOnce); // Nether / End: no sun to trace
         }
-        if (rt.shadowPassFailed || outputs.size() != RtShadowPass.PASS_OUTPUTS.length) return;
-        if (!DlssFrame.matches(targets, outputs, RtShadowPass.PASS_OUTPUTS)) return;
-        rt.guard(() -> {
-            GpuProfiler.mark("RT scene update (BLAS builds, TLAS)");
-            if (!rt.updatedThisFrame) rt.update();
-            if (!skyDimension()) return; // Nether / End: no sun to trace
-            GpuProfiler.mark("RT sun shadow rays");
+    }
+
+    /** One of the RT passes: created when the pack first needs it. If that fails, only this pass is off. */
+    private static final class Pass<T> {
+        final String name, profilerLabel;
+        final Supplier<T> create;
+        final Consumer<T> destroy;
+        T pass;
+        boolean failed;
+
+        Pass(String name, String profilerLabel, Supplier<T> create, Consumer<T> destroy) {
+            this.name = name;
+            this.profilerLabel = profilerLabel;
+            this.create = create;
+            this.destroy = destroy;
+        }
+
+        void destroy() {
+            if (pass != null) destroy.accept(pass);
+        }
+    }
+
+    private Pass<RtGiPass> giPass(String name, String profilerLabel, int mode) {
+        return new Pass<>(name, profilerLabel, () -> new RtGiPass(this, mode), RtGiPass::destroy);
+    }
+
+    /** Runs a pass on this frame's scene (brought up to date first). */
+    private <T> void run(Pass<T> p, BiConsumer<T, VkCommandBuffer> body) {
+        if (p.failed) return;
+        guard(() -> {
+            updateOnce();
+            GpuProfiler.mark(p.profilerLabel);
             try {
-                if (rt.shadowPass == null) rt.shadowPass = new RtShadowPass(rt, false);
+                if (p.pass == null) p.pass = p.create.get();
             } catch (RuntimeException e) {
-                rt.shadowPassFailed = true; // keep the scene and debug view; the pack uses its shadow map
-                RTBridge.LOGGER.error("[RTBridge] Ray traced shadows unavailable", e);
+                p.failed = true;
+                RTBridge.LOGGER.error("[RTBridge] Ray traced {} unavailable", p.name, e);
                 return;
             }
-            rt.shadowPass.run(rt.commandBuffer(), rt.scene, outputs.get(2), targets.getDepthTexture(), targets.getDepthTextureNoHand(), DlssFrame.recentlyEvaluated());
+            body.accept(p.pass, commandBuffer());
         });
+    }
+
+    /** The scene update, at the first pass of the frame that needs it. */
+    private void updateOnce() {
+        if (updatedThisFrame) return;
+        GpuProfiler.mark("RT scene update (BLAS builds, TLAS)");
+        update();
     }
 
     /** Shader pack's final pass done (world rendered, HUD not yet): update the scene, draw the debug view. */
@@ -420,7 +407,7 @@ public final class RayTracing {
                 if (rt.debugView == null) rt.debugView = new RtDebugView(rt);
                 rt.debugView.draw(rt.commandBuffer(), rt.scene);
             }
-            if (DlssConfig.instance().rayTracing == 3 && rt.shadowPass != null) rt.shadowPass.drawDebug(rt.commandBuffer());
+            if (DlssConfig.instance().rayTracing == 3 && rt.shadows.pass != null) rt.shadows.pass.drawDebug(rt.commandBuffer());
         });
     }
 
@@ -443,9 +430,9 @@ public final class RayTracing {
      */
     public static boolean shadowsReplaceShadowMap() {
         RayTracing rt = active();
-        if (rt == null || rt.shadowPass == null || rt.shadowPassFailed) return false;
-        int frame = net.irisshaders.iris.uniforms.SystemTimeUniforms.COUNTER.getAsInt();
-        return ranRecently(frame, rt.shadowPass.lastRunFrame);
+        if (rt == null || rt.shadows.pass == null) return false;
+        int frame = SystemTimeUniforms.COUNTER.getAsInt();
+        return ranRecently(frame, rt.shadows.pass.lastRunFrame);
     }
 
     /**
@@ -460,15 +447,15 @@ public final class RayTracing {
     }
 
     /** colortex12, 13, 14, 15 among a pass's outputs, in that order. */
-    private static java.util.List<com.mojang.renderpearl.api.textures.GpuTextureView> hitBuffers(
-            net.irisshaders.iris.targets.RenderTargets targets, java.util.List<com.mojang.renderpearl.api.textures.GpuTextureView> outputs) {
-        com.mojang.renderpearl.api.textures.GpuTextureView[] views = new com.mojang.renderpearl.api.textures.GpuTextureView[4];
-        for (com.mojang.renderpearl.api.textures.GpuTextureView view : outputs) {
+    private static List<GpuTextureView> hitBuffers(
+            RenderTargets targets, List<GpuTextureView> outputs) {
+        GpuTextureView[] views = new GpuTextureView[4];
+        for (GpuTextureView view : outputs) {
             int index = DlssFrame.colortexIndexOf(targets, view);
             if (index >= 12 && index <= 15) views[index - 12] = view;
         }
         for (var v : views) if (v == null) throw new IllegalStateException("pass without colortex12-15");
-        return java.util.List.of(views);
+        return List.of(views);
     }
 
     /** The ray tracing device features were requested at startup (the RT passes may run this session). */
@@ -483,14 +470,14 @@ public final class RayTracing {
      */
     public static boolean replacesShadowPass() {
         RayTracing rt = active();
-        if (rt == null || rt.giPass == null || rt.reflectionPass == null || rt.cachePass == null) return false;
-        int frame = net.irisshaders.iris.uniforms.SystemTimeUniforms.COUNTER.getAsInt();
+        if (rt == null || rt.gi.pass == null || rt.reflections.pass == null || rt.lightCache.pass == null) return false;
+        int frame = SystemTimeUniforms.COUNTER.getAsInt();
         // no sky (Nether, End): the pack has no sun shadows or god rays there (those passes may not even exist)
         boolean sky = skyDimension();
-        if (sky && (rt.shadowPass == null || rt.godrayPass == null)) return false;
-        boolean all = (!sky || ranRecently(frame, rt.shadowPass.lastRunFrame)) && ranRecently(frame, rt.giPass.lastRunFrame)
-                && ranRecently(frame, rt.reflectionPass.lastRunFrame) && ranRecently(frame, rt.cachePass.lastRunFrame)
-                && (!sky || ranRecently(frame, rt.godrayPass.lastRunFrame));
+        if (sky && (rt.shadows.pass == null || rt.godRays.pass == null)) return false;
+        boolean all = (!sky || ranRecently(frame, rt.shadows.pass.lastRunFrame)) && ranRecently(frame, rt.gi.pass.lastRunFrame)
+                && ranRecently(frame, rt.reflections.pass.lastRunFrame) && ranRecently(frame, rt.lightCache.pass.lastRunFrame)
+                && (!sky || ranRecently(frame, rt.godRays.pass.lastRunFrame));
         if (all != rt.loggedShadowSkip) {
             rt.loggedShadowSkip = all;
             RTBridge.LOGGER.info(all ? "[RTBridge] All shadow-map effects run on the RT cores: shadow pass reduced to Distant Horizons terrain"
@@ -501,7 +488,7 @@ public final class RayTracing {
 
     /** The current dimension has a sky (sun / moon light): false in the Nether and the End. */
     static boolean skyDimension() {
-        net.minecraft.client.multiplayer.ClientLevel level = net.minecraft.client.Minecraft.getInstance().level;
+        ClientLevel level = Minecraft.getInstance().level;
         return level == null || level.dimensionType().hasSkyLight();
     }
 
@@ -594,7 +581,7 @@ public final class RayTracing {
             long address = vkGetBufferDeviceAddress(vk, VkBufferDeviceAddressInfo.calloc(stack).sType$Default().buffer(buffer));
             boolean deviceLocal = true;
             if (hostVisible) {
-                java.nio.IntBuffer flags = stack.mallocInt(1);
+                IntBuffer flags = stack.mallocInt(1);
                 vmaGetAllocationMemoryProperties(vma, pAllocation.get(0), flags);
                 deviceLocal = (flags.get(0) & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
                 long[] bytes = (usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0 ? hostStorageBytes : hostOtherBytes;
@@ -616,7 +603,7 @@ public final class RayTracing {
         int key = usage | (hostVisible ? Integer.MIN_VALUE : 0);
         ArrayDeque<Buffer> free = pool.get(key);
         if (free != null) {
-            for (java.util.Iterator<Buffer> it = free.iterator(); it.hasNext(); ) {
+            for (Iterator<Buffer> it = free.iterator(); it.hasNext(); ) {
                 Buffer b = it.next();
                 if (b.size() >= size && b.size() <= Math.max(size, POOL_MIN_SIZE) * 2) {
                     it.remove();
@@ -656,11 +643,11 @@ public final class RayTracing {
         }
         long offset = stagingUsed;
         stagingUsed = (offset + bytes + 15) & ~15L;
-        org.lwjgl.system.MemoryUtil.memCopy(src, staging.mapped() + offset, bytes);
+        MemoryUtil.memCopy(src, staging.mapped() + offset, bytes);
         flush(staging);
         try (MemoryStack stack = MemoryStack.stackPush()) {
             vkCmdCopyBuffer(cb, staging.handle(), dst.handle(),
-                    org.lwjgl.vulkan.VkBufferCopy.calloc(1, stack).srcOffset(offset).dstOffset(dstOffset).size(bytes));
+                    VkBufferCopy.calloc(1, stack).srcOffset(offset).dstOffset(dstOffset).size(bytes));
         }
         uploadsRecorded = true;
     }
@@ -719,43 +706,37 @@ public final class RayTracing {
     // Image views of Iris's depth textures (main, no hand, no translucents) for the RT passes, by VkImage.
     // Keyed by the texture object, not its VkImage handle: after a shader pack reload a new texture can get the old
     // one's handle value, and a view of the freed image hung the GPU (reflection pass, no-translucents depth).
-    private final java.util.Map<com.mojang.renderpearl.api.textures.GpuTexture, Long> depthViews = new java.util.IdentityHashMap<>();
+    private final Map<GpuTexture, Long> depthViews = new IdentityHashMap<>();
 
     /** A depth-aspect view of a depth texture (kept until shutdown; a resize makes new textures, so new views). */
-    long depthView(com.mojang.renderpearl.api.textures.GpuTexture texture) {
-        com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture t = (com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture) texture;
+    long depthView(GpuTexture texture) {
+        VulkanGpuTexture t = (VulkanGpuTexture) texture;
         for (var it = depthViews.entrySet().iterator(); it.hasNext(); ) { // views of textures Iris has closed
             var e = it.next();
             if (e.getKey().isClosed()) {
                 long old = e.getValue();
-                retire(() -> org.lwjgl.vulkan.VK10.vkDestroyImageView(vk, old, null));
+                retire(() -> VK10.vkDestroyImageView(vk, old, null));
                 it.remove();
             }
         }
         long image = t.vkImage();
         return depthViews.computeIfAbsent(texture, key -> {
             try (MemoryStack stack = MemoryStack.stackPush()) {
-                org.lwjgl.vulkan.VkImageViewCreateInfo vi = org.lwjgl.vulkan.VkImageViewCreateInfo.calloc(stack).sType$Default().image(image)
-                        .viewType(VK_IMAGE_VIEW_TYPE_2D).format(com.mojang.renderpearl.backend.vulkan.VulkanConst.toVk(t.getFormat()))
+                VkImageViewCreateInfo vi = VkImageViewCreateInfo.calloc(stack).sType$Default().image(image)
+                        .viewType(VK_IMAGE_VIEW_TYPE_2D).format(VulkanConst.toVk(t.getFormat()))
                         .subresourceRange(r -> r.aspectMask(VK_IMAGE_ASPECT_DEPTH_BIT).levelCount(1).layerCount(1));
                 LongBuffer out = stack.mallocLong(1);
-                check(org.lwjgl.vulkan.VK10.vkCreateImageView(vk, vi, null, out), "vkCreateImageView(depth)");
+                check(VK10.vkCreateImageView(vk, vi, null, out), "vkCreateImageView(depth)");
                 return out.get(0);
             }
         });
     }
 
     private void destroy() {
-        for (long view : depthViews.values()) org.lwjgl.vulkan.VK10.vkDestroyImageView(vk, view, null);
+        for (long view : depthViews.values()) VK10.vkDestroyImageView(vk, view, null);
         depthViews.clear();
         if (debugView != null) debugView.destroy();
-        if (shadowPass != null) shadowPass.destroy();
-        if (giPass != null) giPass.destroy();
-        if (reflectionPass != null) reflectionPass.destroy();
-        if (cachePass != null) cachePass.destroy();
-        if (godrayPass != null) godrayPass.destroy();
-        if (rainPass != null) rainPass.destroy();
-        if (litHazePass != null) litHazePass.destroy();
+        for (Pass<?> p : passes) p.destroy();
         scene.destroy();
         while (!retired.isEmpty()) retired.pollFirst().release().run();
         for (ArrayDeque<Buffer> free : pool.values()) for (Buffer b : free) destroyBuffer(b);
@@ -773,7 +754,7 @@ public final class RayTracing {
 
     /** Logs the device's memory heaps and whether the CPU can write VRAM directly (resizable BAR) and how much. */
     private void logMemoryHeaps(MemoryStack stack) {
-        org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties mp = org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties.calloc(stack);
+        VkPhysicalDeviceMemoryProperties mp = VkPhysicalDeviceMemoryProperties.calloc(stack);
         vkGetPhysicalDeviceMemoryProperties(vk.getPhysicalDevice(), mp);
         StringBuilder b = new StringBuilder();
         long barHeap = -1;
