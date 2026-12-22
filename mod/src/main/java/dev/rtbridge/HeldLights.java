@@ -37,7 +37,7 @@ import java.util.Map;
  * Record ({@link #RECORD_BYTES}, 16 uints): position (3 floats, TLAS space), kind (0: light box colour, 1: light-emitting
  * block colour) | pack material << 8, block id, texture rectangle min, max, middle (packed like the quad texcoords),
  * the holder's box (min, max: 6 floats; its shadow rays pass anything in it: the holder's own body, arm and the item),
- * 2 unused.
+ * 1 if a Physics Mod object (a swinging lantern: the lit haze takes it into its shadowed light grid, not per pixel), 1 unused.
  */
 public final class HeldLights {
     static final int MAX = 64, RECORD_BYTES = 64; // (the shader's HELD_MAX: a village's swinging lanterns are 20-30)
@@ -49,7 +49,7 @@ public final class HeldLights {
     private record Look(int kind, int material, int id, int uvMin, int uvMax, int mid) {
     }
 
-    private record Light(double x, double y, double z, Look look, double dist2, double[] box) {
+    private record Light(double x, double y, double z, Look look, double dist2, double[] box, boolean physics) {
     }
 
     private static final Map<BlockState, Look> looks = new HashMap<>();
@@ -117,7 +117,7 @@ public final class HeldLights {
                 // the holder: its bounding box, wider for the arms and the item
                 double hw = le.getBbWidth() * 0.5 + 0.35 * le.getScale();
                 double[] box = {p.x - hw, p.y - 0.05, p.z - hw, p.x + hw, p.y + le.getBbHeight() + 0.2, p.z + hw};
-                lights.add(new Light(x, y, z, look, dx * dx + dy * dy + dz * dz, box));
+                lights.add(new Light(x, y, z, look, dx * dx + dy * dy + dz * dz, box, false));
             }
         }
         int before = lights.size();
@@ -140,7 +140,8 @@ public final class HeldLights {
             MemoryUtil.memPutInt(r + 28, light.look.mid);
             for (int k = 0; k < 6; k++)
                 MemoryUtil.memPutFloat(r + 32 + k * 4L, (float) (light.box[k] - (k % 3 == 0 ? originX : k % 3 == 1 ? originY : originZ)));
-            MemoryUtil.memPutLong(r + 56, 0L);
+            MemoryUtil.memPutInt(r + 56, light.physics ? 1 : 0);
+            MemoryUtil.memPutInt(r + 60, 0);
         }
         return n;
     }
@@ -179,7 +180,7 @@ public final class HeldLights {
             if (d2 > PHYSICS_RANGE * PHYSICS_RANGE) continue;
             // its own triangles (and the chain just above) do not shadow it
             double[] box = {x - 0.45, y - 0.45, z - 0.45, x + 0.45, y + 0.7, z + 0.45};
-            lights.add(new Light(x, y, z, look, d2, box));
+            lights.add(new Light(x, y, z, look, d2, box, true));
         }
     }
 

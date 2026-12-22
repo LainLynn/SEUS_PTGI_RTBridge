@@ -231,6 +231,9 @@ final class RtGiPass {
             // Lit haze (mode 3): the lights are weighed for a point in the air, which sees them from all sides (no
             // surface, no horizon: torchWeight / faceWeight / boltWeight ignore n)
             bool gInAir = false;
+            // Lit haze light grid: of the held light records only Physics Mod's objects (word 14 = 1: swinging lanterns,
+            // which barely move); the lights in hands stay with the per-pixel march, which follows them exactly
+            bool gHeldPhysicsOnly = false;
 
             // A light box's unshadowed share of a surface point's GI (glow colour aside).
             float torchWeight(vec3 d, float dist2, vec3 n) {
@@ -373,7 +376,7 @@ final class RtGiPass {
                 selSection = ivec3(0);
                 selIndex = 0u;
                 selKind = 0;
-                int budget = EMITTER_BUDGET;
+                int budget = EMITTER_BUDGET; // emitter records looked at (bounds the cost in the middle of many)
                 // held light sources (HeldLights): like a light box / block of their kind at the hand
                 uint heldCount = held ? min(pc.heldCount, HELD_MAX) : 0u;
                 for (uint i = 0u; i < heldCount; i++) {
@@ -383,6 +386,7 @@ final class RtGiPass {
                     vec3 d = centre - o;
                     float dist2 = dot(d, d);
                     bool bolt = (hd.data[b + 3u] & 0xFFu) == 2u; // a lightning bolt segment: its own range and strength
+                    if (gHeldPhysicsOnly && hd.data[b + 14u] == 0u) continue;
                     if (!bolt && dist2 > HELD_RANGE * HELD_RANGE) continue;
                     float w = bolt ? boltWeight(hd, b, o, n)
                             : torchWeight(d, dist2, n) * ((hd.data[b + 3u] & 0xFFu) == 1u ? pc.emitterScale : pc.torchScale) * pc.heldScale
@@ -396,7 +400,8 @@ final class RtGiPass {
                         selKind = 2;
                         selTarget = w;
                     }
-                } // emitter records looked at (bounds the cost in the middle of many)
+                }
+                if (!torches && !emitters) return; // held lights only: no sections to look through
                 for (int dy = -1; dy <= 1; dy++) for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) {
                     ivec3 s = s0 + ivec3(dx, dy, dz);
                     int slot;
@@ -797,15 +802,19 @@ final class RtGiPass {
             //    key tells which block a cell holds now). A quarter of the cells a frame take one sample of the light
             //    reaching a random point in them (directLight in the air: a light picked by its unshadowed share, one
             //    shadow ray), averaged over the last ~16 samples. World-anchored: moving the camera disturbs nothing.
-            //    Light boxes and light-emitting blocks only.
-            // 1: per pixel, the view ray through the grid (0.75 block steps, jittered start), plus the held lights
+            //    Light boxes, light-emitting blocks and Physics Mod's light objects (swinging lanterns: shadowed here,
+            //    so a lantern indoors does not light the haze over the roof).
+            // 1: per pixel, the view ray through the grid (0.75 block steps, jittered start), plus the lights in hands
             //    (which move with their holder: no grid lag) exactly, from 8 fixed equi-angular samples each, unshadowed.
+            //    Both fade in over the first pc.light.w blocks (the pack's PRECIP_LIGHT_START): a lantern next to the
+            //    camera would otherwise light the thin haze right in front of it.
             //   radiance = integral of rho(t) T(t) x (light reaching t) / 2 dt   (x sigma: composite5)
             // rho(t) = 1 - exp(-t / start) (the pack's PrecipFogPath density), T(t) = exp(-sigma x path(t)); the light in
             // light box glow units (solid angle / 2pi: / 2 makes it / 4pi, isotropic scattering; held lights: x 4pi HG).
             // Written to the render quadrant's right neighbour in colortex12 (rgb, w = 6 + .99 sqrt(ray length / 64));
             // composite5 smooths it a little, multiplies it by the fog's extinction and adds it.
-            // pc.light: x = the fog's extinction (without the pack's sky exposure), y = PRECIP_FOG_START, z = phase g.
+            // pc.light: x = the fog's extinction (without the pack's sky exposure), y = PRECIP_FOG_START, z = phase g,
+            // w = PRECIP_LIGHT_START.
             layout(buffer_reference, std430, buffer_reference_align = 16) buffer HazeGrid { uvec4 cell[]; };
             const ivec3 HAZE_SIZE = ivec3(128, 64, 128), HAZE_HALF = ivec3(64, 32, 64);
 
@@ -819,7 +828,7 @@ final class RtGiPass {
                 return uint((c.z * HAZE_SIZE.y + c.y) * HAZE_SIZE.x + c.x);
             }
 
-            void hazeUpdate(ivec2 p, bool torches, bool emitters) {
+            void hazeUpdate(ivec2 p, bool torches, bool emitters, bool held) {
                 ivec3 c = ivec3(p.x, p.y & 63, p.y >> 6);
                 ivec3 org = ru.hazeOrigin.xyz;
                 ivec3 lo = ivec3(floor(pc.cameraOffset.xyz)) + org - HAZE_HALF;
@@ -839,6 +848,15 @@ final class RtGiPass {
                 vec3 r3 = vec3(float(hash(seed + 1u) >> 8), float(hash(seed + 2u) >> 8), float(hash(seed + 3u) >> 8)) / 16777216.0;
                 gInAir = true;
                 vec3 s = directLight(vec3(b - org) + r3, vec3(0.0, 1.0, 0.0), hash(seed + 4u), 0u, torches, emitters, false, vec3(0.0), 0);
+                if (held) {
+                    // the swinging lanterns apart, two samples: a village has many, most of them behind a wall for any
+                    // one cell, and one pick among all the lights left neighbouring cells unevenly bright (patchy haze)
+                    gHeldPhysicsOnly = true;
+                    vec3 r4 = fract(r3 + 0.5); // the opposite part of the cell
+                    s += 0.5 * directLight(vec3(b - org) + r3, vec3(0.0, 1.0, 0.0), hash(seed + 5u), 0u, false, false, true, vec3(0.0), 0);
+                    s += 0.5 * directLight(vec3(b - org) + r4, vec3(0.0, 1.0, 0.0), hash(seed + 6u), 0u, false, false, true, vec3(0.0), 0);
+                    gHeldPhysicsOnly = false;
+                }
                 gInAir = false;
                 if (any(isnan(s)) || any(isinf(s))) s = vec3(0.0);
                 vec2 bn = unpackHalf2x16(v.y);
@@ -851,7 +869,7 @@ final class RtGiPass {
             vec3 hazeMarch(vec3 o, vec3 dir, float tEnd, uint seed, bool held) {
                 const float T0 = 0.2, STEP = 0.75;
                 if (tEnd <= T0) return vec3(0.0);
-                float sigma = pc.light.x, start = max(pc.light.y, 1e-3), g = pc.light.z;
+                float sigma = pc.light.x, start = max(pc.light.y, 1e-3), g = pc.light.z, nearStart = pc.light.w;
                 HazeGrid grid = HazeGrid(ru.hazeGrid.xy);
                 ivec3 org = ru.hazeOrigin.xyz, camB = ivec3(floor(o));
                 vec3 sum = vec3(0.0);
@@ -861,7 +879,11 @@ final class RtGiPass {
                 for (int i = 0; i < 96 && t < tEnd; i++, t += STEP) {
                     ivec3 bl = ivec3(floor(o + dir * t));
                     if (any(greaterThanEqual(abs(bl - camB), HAZE_HALF))) { dbgEnd = t; break; } // left the grid
-                    ivec3 b = bl + org;
+                    // a random point within half a block: on average a blend of the cells around (trilinear) for one read,
+                    // so the cells' edges do not show. It never reaches past a full block: no light through walls.
+                    uint js = hash(seed + 0x9e3779b9u * uint(i + 1));
+                    vec3 jit = vec3(float(js & 1023u), float((js >> 10) & 1023u), float((js >> 20) & 1023u)) / 1024.0 - 0.5;
+                    ivec3 b = ivec3(floor(o + dir * t + jit)) + org;
                     uvec4 v = grid.cell[hazeIndex(b)];
                     dbgSteps++;
                     if (v.z != hazeKey(b)) continue;
@@ -871,7 +893,8 @@ final class RtGiPass {
                     if (lum > 1e-5) dbgLit++;
                     if (lum > dbgMax) { dbgMax = lum; dbgMaxT = t; }
                     float e = exp(-t / start);
-                    sum += L * ((1.0 - e) * exp(-sigma * (t - start * (1.0 - e))) * 0.5 * min(STEP, tEnd - t));
+                    float fadeIn = nearStart > 0.0 ? smoothstep(0.0, nearStart, t) : 1.0;
+                    sum += L * (fadeIn * (1.0 - e) * exp(-sigma * (t - start * (1.0 - e))) * 0.5 * min(STEP, tEnd - t));
                 }
                 // rtGiDebug 512: the screen centre's ray, logged by the mod (Haze probe)
                 probeF(0u, tEnd); probeU(1u, dbgSteps); probeU(2u, dbgValid); probeU(3u, dbgLit); probeF(4u, dbgMax);
@@ -885,7 +908,7 @@ final class RtGiPass {
                     for (uint i = 0u; i < count; i++) {
                         uint b = i * 16u;
                         uint kind = hd.data[b + 3u] & 0xFFu;
-                        if (kind == 2u) continue; // (lightning: the pack's flash)
+                        if (kind == 2u || hd.data[b + 14u] != 0u) continue; // (lightning: the pack's flash; Physics Mod lights: the grid)
                         vec3 c = uintBitsToFloat(uvec3(hd.data[b], hd.data[b + 1u], hd.data[b + 2u]));
                         float delta = dot(c - o, dir);
                         float D = max(length(o + dir * delta - c), 0.05);
@@ -904,7 +927,8 @@ final class RtGiPass {
                             float e = exp(-tt / start);
                             float cosT = dot(normalize(c - xx), dir);
                             float phase = (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * cosT, 1e-4), 1.5); // 4pi x HG
-                            part += w * 0.5 * phase * (1.0 - e) * exp(-sigma * (tt - start * (1.0 - e))) / pdf;
+                            float fadeIn = nearStart > 0.0 ? smoothstep(0.0, nearStart, tt) : 1.0;
+                            part += w * fadeIn * 0.5 * phase * (1.0 - e) * exp(-sigma * (tt - start * (1.0 - e))) / pdf;
                         }
                         vec3 colour = kind == 1u
                                 ? emitterColourOf((hd.data[b + 3u] >> 8) & 0xFFu, unpackTexcoord(hd.data[b + 5u]), unpackTexcoord(hd.data[b + 6u]), vec3(1.0))
@@ -961,7 +985,7 @@ final class RtGiPass {
                 if (p.x >= pc.region.x || p.y >= pc.region.y) return;
                 const int mode = RT_MODE; // 0: GI, 1: reflections, 2: light cache, 3: lit haze (one pipeline per mode: the others' code drops out)
                 if (mode == 3) {
-                    if (ru.hazeGrid.z == 0u) { hazeUpdate(p, (pc.region.w & 16) != 0, (pc.region.w & 32) != 0); return; }
+                    if (ru.hazeGrid.z == 0u) { hazeUpdate(p, (pc.region.w & 16) != 0, (pc.region.w & 32) != 0, (pc.region.w & 64) != 0 && pc.heldCount > 0u); return; }
                     if (p == pc.region.xy / 2 && ru.dbgProbe.xy != uvec2(0u)) gProbe = ru.dbgProbe.xy;
                     float depth = texelFetch(depthTex, p, 0).r;
                     // (the direction from two points of the pixel's ray: view bobbing moves the eye a few centimetres)
@@ -991,7 +1015,7 @@ final class RtGiPass {
                             HeldData hd = HeldData(pc.heldLights);
                             for (uint i = 0u; i < min(pc.heldCount, HELD_MAX); i++) {
                                 uint hb = i * 16u, kind = hd.data[hb + 3u] & 0xFFu;
-                                if (kind == 2u) continue;
+                                if (kind == 2u || hd.data[hb + 14u] != 0u) continue; // (Physics Mod lights: in the grid's cell)
                                 float w = lightTarget(2, ivec3(0), i, xf, dir, false, false, true);
                                 if (w <= 0.0) continue;
                                 vec3 colour = kind == 1u
@@ -1565,7 +1589,8 @@ final class RtGiPass {
                     .putFloat(140, reflection ? reflectionDistance() : mode == MODE_LIT_HAZE ? LIT_HAZE_DISTANCE : MAX_DISTANCE);
             if (mode == MODE_LIT_HAZE) {
                 // (no sun here: the fog's extinction, its start, the phase function's asymmetry)
-                pc.putFloat(144, litHazeSigma).putFloat(148, packOption("PRECIP_FOG_START")).putFloat(152, LIT_HAZE_G).putFloat(156, 0f);
+                pc.putFloat(144, litHazeSigma).putFloat(148, packOption("PRECIP_FOG_START")).putFloat(152, LIT_HAZE_G)
+                        .putFloat(156, packOption("PRECIP_LIGHT_START"));
             } else {
                 pc.putFloat(144, light.x).putFloat(148, light.y).putFloat(152, light.z)
                         .putFloat(156, (float) Math.tan(Math.toRadians(DlssConfig.instance().rtSunRadius)));
