@@ -7,6 +7,7 @@ import com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
 import net.irisshaders.iris.Iris;
 import net.irisshaders.iris.pbr.texture.PBRAtlasHolder;
+import net.irisshaders.iris.pbr.texture.PBRAtlasTexture;
 import net.irisshaders.iris.pbr.texture.TextureAtlasExtension;
 import net.irisshaders.iris.shadows.ShadowRenderer;
 import net.irisshaders.iris.targets.RenderTarget;
@@ -92,6 +93,7 @@ final class RtGiPass {
             layout(set = 0, binding = 8) uniform sampler2D handDepth;
             layout(set = 0, binding = 9) uniform sampler2D noHandDepth;
             // The resource pack's normal / height atlas (Iris PBR, height in alpha; flag 256: there is one)
+            // Reflections: the specular atlas instead (smoothness / metalness of what they show)
             layout(set = 0, binding = 10) uniform sampler2D normalAtlas;
             layout(push_constant) uniform Params {
                 mat4 projectionInverse; // pack's gbufferProjectionInverse
@@ -110,7 +112,7 @@ final class RtGiPass {
                 uvec2 heldLights;       // HeldLights records (GI, flag 64)
                 uint heldCount;
                 float heldScale;        // brightness factor on them
-                float pomDepth;         // the pack's PARALLAX_DEPTH * 0.2 (POM self-shadowing of the direct light)
+                float pomDepth;         // the pack's PARALLAX_DEPTH * 0.2 (POM self-shadowing of the direct light); reflections: its specular map channels
                 float lavaScale;        // rtLavaLight: extra factor on lava's direct light (pack block ids 10, 11)
             } pc;
 
@@ -1354,6 +1356,7 @@ final class RtGiPass {
                 // units (pc.torchBounce = the pack's 0.125 x GI_LIGHT_TORCH_INTENSITY for glow).
                 if (reflection && (pc.region.w & (16 | 32 | 64)) != 0) {
                     vec3 hitAlbedo = entity ? tint : pow(max(textureLod(blockAtlas, uv, 0.0).rgb, vec3(0.0)), vec3(2.2)) * tint;
+                    hitAlbedo.r = mix(hitAlbedo.r, hitAlbedo.g, 1.0 / 6.0); // the pack's TransformInputColor, as on screen
                     uint hitSeed = hash(uint(p.x) * 2654435761u + hash(uint(p.y) * 40503u + uint(pc.region.z) * 9176u + 77u));
                     // (512 / 1024: torches / light-emitting blocks already reach the light cache in full, rtTorchBounce /
                     // rtEmissiveBounce = 1: the pack's own lighting of the hit has them; held lights never do)
@@ -1380,8 +1383,16 @@ final class RtGiPass {
                 // atlas coordinate, for the emissive map).
                 bool ownAlbedo = reflection && !entity;
                 if (ownAlbedo) tint *= pow(max(textureLod(blockAtlas, uv, 0.0).rgb, vec3(0.0)), vec3(2.2));
+                // Reflections: + 64 x the block's smoothness (x) / metalness (z) in 31 steps, for its shine (0: no PBR
+                // resource pack). Whole numbers up to 2047: exact in the 16-bit float.
+                vec2 shine = vec2(0.0);
+                if (ownAlbedo && (pc.region.w & 256) != 0) {
+                    vec4 spec = textureLod(normalAtlas, uv, 0.0);
+                    int channels = int(pc.pomDepth + 0.5); // (reflections: the pack's SPEC_CHANNEL_*, smoothness + 4 x metalness)
+                    shine = round(clamp(vec2(spec[channels & 3], spec[(channels >> 2) & 3]), 0.0, 1.0) * 31.0) * 64.0;
+                }
                 imageStore(img13, q, entity ? vec4(-1.0, 0.0, 0.0, 0.0)
-                        : vec4(floor(u64.x), fract(u64.x) + (ownAlbedo ? 2.0 : 0.0), floor(u64.y), fract(u64.y)));
+                        : vec4(floor(u64.x) + shine.x, fract(u64.x) + (ownAlbedo ? 2.0 : 0.0), floor(u64.y) + shine.y, fract(u64.y)));
                 imageStore(img14, q, vec4(tint, nOut.y)); // albedo multiplier (tint x glass)
                 imageStore(img15, q, vec4(glow, nOut.z));
             }
@@ -1529,7 +1540,7 @@ final class RtGiPass {
                     .pImageInfo(VkDescriptorImageInfo.calloc(1, stack).sampler(nearestSampler).imageView(handView).imageLayout(VK_IMAGE_LAYOUT_GENERAL));
             writes.get(9).sType$Default().dstSet(set).dstBinding(9).descriptorCount(1).descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                     .pImageInfo(VkDescriptorImageInfo.calloc(1, stack).sampler(nearestSampler).imageView(noHandView).imageLayout(VK_IMAGE_LAYOUT_GENERAL));
-            long normalAtlasView = normalAtlasView();
+            long normalAtlasView = pbrAtlasView(reflection);
             writes.get(10).sType$Default().dstSet(set).dstBinding(10).descriptorCount(1).descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                     .pImageInfo(VkDescriptorImageInfo.calloc(1, stack).sampler(nearestSampler)
                             .imageView(normalAtlasView != 0 ? normalAtlasView : atlasHandle).imageLayout(VK_IMAGE_LAYOUT_GENERAL));
@@ -1589,7 +1600,7 @@ final class RtGiPass {
             boolean held = (mode == MODE_GI || mode == MODE_REFLECTIONS || mode == MODE_LIT_HAZE) && (heldOn || DlssConfig.instance().rtLightning > 0f && Lightning.active());
             pc.putInt(REGION, traceW).putInt(REGION + 4, traceH).putInt(REGION + 8, frame)
                     .putInt(REGION + 12, (glStyle ? 2 : 0) | (mode << 2) | (torches ? 16 : 0) | (emitters ? 32 : 0) | (held ? 64 : 0)
-                    | (RayTracing.skyDimension() ? 0 : 128) | (mode == MODE_GI && normalAtlasView != 0 ? 256 : 0)
+                    | (RayTracing.skyDimension() ? 0 : 128) | ((mode == MODE_GI || reflection) && normalAtlasView != 0 ? 256 : 0)
                     | (reflection && DlssConfig.instance().rtTorchBounce >= 0.99f ? 512 : 0)
                     | (reflection && DlssConfig.instance().rtEmissiveBounce >= 0.99f ? 1024 : 0)
                     | (reflection || mode == MODE_LIT_HAZE ? 0 : DlssConfig.instance().rtGiDebug << 12));
@@ -1618,7 +1629,8 @@ final class RtGiPass {
             }
             pc.putLong(HELD_LIGHTS, heldAddress).putInt(HELD_COUNT, heldCount)
                     .putFloat(HELD_SCALE, DlssConfig.instance().rtHeldLight * packOption("HELD_LIGHT"))
-                    .putFloat(POM_DEPTH, packOption("PARALLAX_DEPTH") * 0.2f)
+                    .putFloat(POM_DEPTH, reflection ? PackOptions.number("SPEC_CHANNEL_SMOOTHNESS", 0f) + 4f * PackOptions.number("SPEC_CHANNEL_METALNESS", 1f)
+                            : packOption("PARALLAX_DEPTH") * 0.2f)
                     .putFloat(LAVA_SCALE, DlssConfig.instance().rtLavaLight);
             if (mode == MODE_GI && DlssConfig.instance().rtLightReuse && (torches || emitters || held)) {
                 fillReuse(cb, reuseParams, traceW, traceH, frame, cam, scene, pc.getFloat(160), pc.getFloat(164), projection,
@@ -1781,14 +1793,14 @@ final class RtGiPass {
         return DlssConfig.instance().rtDistantHorizons ? Math.max(MAX_REFLECTION_DISTANCE, DlssConfig.instance().rtDhDistance + 256f) : MAX_REFLECTION_DISTANCE;
     }
 
-    /** The resource pack's normal / height atlas Iris built for the block atlas (0: none, e.g. no PBR resource pack). */
-    private static long normalAtlasView() {
+    /** The resource pack's normal / height or specular atlas Iris built for the block atlas (0: none, e.g. no PBR resource pack). */
+    private static long pbrAtlasView(boolean specular) {
         try {
             if (Minecraft.getInstance().getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS)
                     instanceof TextureAtlasExtension ext) {
                 PBRAtlasHolder holder = ext.getPBRHolder();
-                if (holder != null && holder.getNormalAtlas() != null
-                        && holder.getNormalAtlas().getTextureView() instanceof VulkanGpuTextureView view) return view.vkImageView();
+                PBRAtlasTexture atlas = holder == null ? null : specular ? holder.getSpecularAtlas() : holder.getNormalAtlas();
+                if (atlas != null && atlas.getTextureView() instanceof VulkanGpuTextureView view) return view.vkImageView();
             }
         } catch (RuntimeException ignored) {
             // not uploaded yet
