@@ -42,10 +42,13 @@ CP=$(printf '%s:' \
   "$DH_JAR" \
   "$LIBS/com/mojang/brigadier/1.3.10/brigadier-1.3.10.jar" \
   "$LIBS/org/joml/joml/1.10.8/joml-1.10.8.jar" \
+  "$LIBS/org/jspecify/jspecify/1.0.0/jspecify-1.0.0.jar" \
+  "$LIBS/com/mojang/datafixerupper/10.0.21/datafixerupper-10.0.21.jar" \
   "$LIBS/com/google/guava/guava/33.3.1-jre/guava-33.3.1-jre.jar" \
   "$LIBS/org/lwjgl/lwjgl/3.4.3/lwjgl-3.4.3.jar" \
   "$LIBS/org/lwjgl/lwjgl-vulkan/3.4.3/lwjgl-vulkan-3.4.3.jar" \
   "$LIBS/org/lwjgl/lwjgl-vma/3.4.3/lwjgl-vma-3.4.3.jar" \
+  "$LIBS/org/lwjgl/lwjgl-sdl/3.4.3/lwjgl-sdl-3.4.3.jar" \
   "$LIBS/org/lwjgl/lwjgl-shaderc/3.4.3/lwjgl-shaderc-3.4.3.jar" \
   "$LIBS/org/slf4j/slf4j-api/2.0.17/slf4j-api-2.0.17.jar" \
   "$LIBS/it/unimi/dsi/fastutil/8.5.18/fastutil-8.5.18.jar")

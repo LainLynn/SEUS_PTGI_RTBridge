@@ -8,6 +8,8 @@
     "VulkanDeviceMixin",
     "VulkanCommandEncoderAccessor",
     "MinecraftMixin",
+    "MouseHandlerMixin",
+    "CameraMixin",
     "FrontendGpuSurfaceAccessor",
     "VulkanGpuSurfaceAccessor",
     "VulkanGpuSurfaceMixin",

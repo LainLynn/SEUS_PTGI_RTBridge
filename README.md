@@ -138,6 +138,12 @@ Options:
    **RTBridge** page in Sodium's video settings. HDR turns on by itself when Windows / your desktop has HDR
    enabled for the display; otherwise the game stays SDR.
 
+**Frame Warp (Reflex 2)**, on the RTBridge page and off by default, turns each frame to the newest mouse position just
+before it is shown, so looking around feels faster than the frame rate (walking and clicks do not). It is RTBridge's own
+implementation, not NVIDIA's runtime. It works in first person, with or without Frame Generation; the world
+is drawn a little ahead of the mouse ("Draw ahead") and wider than shown ("Hidden margin", which softens the picture
+slightly) so that turns do not stretch the picture's edges. It gains most on Linux with Wayland, where it reads the mouse directly.
+
 The settings are stored in `rtbridge/config.properties` in the game folder. If DLSS doesn't turn on, check the game
 log for lines starting with `[RTBridge]` and the NGX log in `rtbridge/data/`.
 

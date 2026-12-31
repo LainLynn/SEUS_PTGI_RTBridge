@@ -6,6 +6,7 @@ import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.device.GpuSurface;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import dev.rtbridge.CpuTimer;
+import dev.rtbridge.FrameWarp;
 import dev.rtbridge.GpuProfiler;
 import dev.rtbridge.RTBridge;
 import dev.rtbridge.RayTracing;
@@ -29,6 +30,7 @@ abstract class MinecraftMixin {
 
     @Inject(method = "runTick(Z)V", at = @At("HEAD"))
     private void rtBridge$reflexFrameStart(boolean advanceGameTime, CallbackInfo ci) {
+        FrameWarp.afterPoll(); // (the game polls its events just before runTick)
         Reflex.frameStart();
     }
 

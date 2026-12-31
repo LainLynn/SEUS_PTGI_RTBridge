@@ -61,6 +61,7 @@ public final class Hdr {
             layout(set = 0, binding = 2) uniform sampler2D sceneTex;                   // the pack's HDR picture
             layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D outImage;
             layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D outHudless;
+            layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D outCropped; // outImage before the HUD (shown < 1)
             layout(push_constant) uniform Push {
                 float paperWhite;  // nits
                 float peak;        // nits
@@ -68,8 +69,8 @@ public final class Hdr {
                 float uiBrightness; // HUD / GUI brightness factor (on paper white)
                 ivec2 size;
                 int flags;         // 1: the pack's HDR picture is valid this frame
-                int pad;
-            } pc;
+                float shown;       // Frame Warp's hidden margin: the part of the HDR picture that is shown (per axis);
+            } pc;                  // the main images are cropped to it already, outHudless keeps all of it
 
             // Rec. 709 -> Rec. 2020 primaries (linear)
             const mat3 TO_2020 = mat3(0.6274040, 0.0690970, 0.0163916,
@@ -89,6 +90,21 @@ public final class Hdr {
 
             float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
+            """ + Overscan.SHARP + """
+            // The pack's picture at uv (v: its value there) with the pack's final pass: sharpening from the four diagonal
+            // half-texel neighbours (bilinear)
+            vec3 picture(vec2 uv, vec3 v) {
+                vec2 texel = 1.0 / vec2(pc.size);
+                vec3 cs = textureLod(sceneTex, uv + 0.5 * texel * vec2(1.0, 1.0), 0.0).rgb
+                        + textureLod(sceneTex, uv + 0.5 * texel * vec2(1.0, -1.0), 0.0).rgb
+                        + textureLod(sceneTex, uv + 0.5 * texel * vec2(-1.0, 1.0), 0.0).rgb
+                        + textureLod(sceneTex, uv + 0.5 * texel * vec2(-1.0, -1.0), 0.0).rgb;
+                cs = (cs - v) / 3.0;
+                v += clamp(dot(v - cs, vec3(0.333333)), -0.1, 0.1) * pc.sharpening * sqrt(max(luminance(v), 0.0))
+                        * normalize(v + 1e-8);
+                return pow(max(v, vec3(0.0)), vec3(2.2));
+            }
+
             void main() {
                 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
                 if (p.x >= pc.size.x || p.y >= pc.size.y) return;
@@ -98,18 +114,15 @@ public final class Hdr {
                 if ((pc.flags & 1) != 0) {
                     vec3 s = imageLoad(hudlessImage, p).rgb;
                     bool hud = any(greaterThan(abs(c - s), vec3(0.5 / 255.0)));
-                    // the pack's final pass: sharpening from the four diagonal half-texel neighbours (bilinear)
-                    vec2 texel = 1.0 / vec2(pc.size), uv = (vec2(p) + 0.5) * texel;
-                    vec3 v = texelFetch(sceneTex, p, 0).rgb;
-                    vec3 cs = textureLod(sceneTex, uv + 0.5 * texel * vec2(1.0, 1.0), 0.0).rgb
-                            + textureLod(sceneTex, uv + 0.5 * texel * vec2(1.0, -1.0), 0.0).rgb
-                            + textureLod(sceneTex, uv + 0.5 * texel * vec2(-1.0, 1.0), 0.0).rgb
-                            + textureLod(sceneTex, uv + 0.5 * texel * vec2(-1.0, -1.0), 0.0).rgb;
-                    cs = (cs - v) / 3.0;
-                    v += clamp(dot(v - cs, vec3(0.333333)), -0.1, 0.1) * pc.sharpening * sqrt(max(luminance(v), 0.0))
-                            * normalize(v + 1e-8);
-                    noHud = pow(max(v, vec3(0.0)), vec3(2.2));
-                    withHud = hud ? ui : noHud;
+                    vec2 uv = (vec2(p) + 0.5) / vec2(pc.size);
+                    noHud = picture(uv, texelFetch(sceneTex, p, 0).rgb);
+                    vec3 shown = noHud;
+                    if (pc.shown < 1.0) {
+                        vec2 at = (uv - 0.5) * pc.shown + 0.5;
+                        shown = picture(at, sharp(sceneTex, at));
+                        imageStore(outCropped, p, vec4(encode(shown), 1.0));
+                    }
+                    withHud = hud ? ui : shown;
                 }
                 imageStore(outImage, p, vec4(encode(withHud), 1.0));
                 imageStore(outHudless, p, vec4(encode(noHud), 1.0));
@@ -121,13 +134,14 @@ public final class Hdr {
     private static VkDevice device;
     private static long shaderModule, setLayout, pipelineLayout, pipeline, linearSampler;
 
-    private static GpuTexture finalCopy, hudlessCopy, out, outHudless;
+    private static GpuTexture finalCopy, hudlessCopy, out, outHudless, outCropped;
     private static GpuTextureView outView;
     private static int texW, texH;
 
     private static VulkanGpuTextureView sceneView; // colortex0 as composite15 wrote it, this frame
     private static boolean hudlessCaptured;
     private static boolean loggedFirst;
+    private static boolean sceneShown;   // the last compose had the pack's HDR picture
 
     private Hdr() {}
 
@@ -258,7 +272,7 @@ public final class Hdr {
 
             DlssConfig c = DlssConfig.instance();
             try (MemoryStack stack = MemoryStack.stackPush()) {
-                VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(5, stack);
+                VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(6, stack);
                 storage(writes.get(0), 0, view(finalCopy), stack);
                 storage(writes.get(1), 1, view(hudlessCopy), stack);
                 writes.get(2).sType$Default().dstBinding(2).descriptorCount(1).descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
@@ -266,15 +280,17 @@ public final class Hdr {
                                 .imageView(haveScene ? scene.vkImageView() : view(finalCopy)).imageLayout(VK_IMAGE_LAYOUT_GENERAL));
                 storage(writes.get(3), 3, view(out), stack);
                 storage(writes.get(4), 4, view(outHudless), stack);
+                storage(writes.get(5), 5, view(outCropped), stack);
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
                 vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, writes);
                 ByteBuffer pc = stack.malloc(PUSH_SIZE);
                 pc.putFloat(0, c.hdrPaperWhite).putFloat(4, c.hdrPeak).putFloat(8, 0.5f * c.hdrSharpening)
-                        .putFloat(12, c.hdrUiBrightness).putInt(16, w).putInt(20, h).putInt(24, haveScene ? 1 : 0).putInt(28, 0);
+                        .putFloat(12, c.hdrUiBrightness).putInt(16, w).putInt(20, h).putInt(24, haveScene ? 1 : 0).putFloat(28, FrameWarp.shown());
                 vkCmdPushConstants(cb, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
                 vkCmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
             }
             fullBarrier(cb);
+            sceneShown = haveScene;
             if (!loggedFirst) {
                 loggedFirst = true;
                 RTBridge.LOGGER.info("[RTBridge] HDR: first frame composed ({}x{}, shader pack HDR picture: {})", w, h, haveScene ? "yes" : "no");
@@ -291,13 +307,22 @@ public final class Hdr {
         return (VulkanGpuTexture) outHudless;
     }
 
+    /** The same, cropped to what is shown (only written while Frame Warp's margin is on). */
+    static VulkanGpuTexture croppedOutput() {
+        return (VulkanGpuTexture) outCropped;
+    }
+
+    static boolean sceneShown() {
+        return sceneShown;
+    }
+
     // ---- helpers -------------------------------------------------------------------------------------------------
 
-    private static VkCommandBuffer commandBuffer() {
+    static VkCommandBuffer commandBuffer() {
         return ((VulkanCommandEncoderAccessor) vulkanDevice.createCommandEncoder()).rtBridge$commandBuffer();
     }
 
-    private static void storage(VkWriteDescriptorSet w, int binding, long view, MemoryStack stack) {
+    static void storage(VkWriteDescriptorSet w, int binding, long view, MemoryStack stack) {
         w.sType$Default().dstBinding(binding).descriptorCount(1).descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                 .pImageInfo(VkDescriptorImageInfo.calloc(1, stack).imageView(view).imageLayout(VK_IMAGE_LAYOUT_GENERAL));
     }
@@ -314,7 +339,7 @@ public final class Hdr {
 
     private static void ensureTextures(int w, int h) {
         if (out != null && w == texW && h == texH) return;
-        for (GpuTexture t : new GpuTexture[]{finalCopy, hudlessCopy, out, outHudless}) {
+        for (GpuTexture t : new GpuTexture[]{finalCopy, hudlessCopy, out, outHudless, outCropped}) {
             if (t == null) continue;
             GpuTextureView v = VIEWS.remove(t);
             if (v != null) v.close();
@@ -327,12 +352,13 @@ public final class Hdr {
         hudlessCopy = gpu.createTexture("RTBridge HDR HUD-less copy", copyUsage, GpuFormat.RGBA8_UNORM, w, h, 1, 1);
         out = gpu.createTexture("RTBridge HDR output", outUsage, GpuFormat.RGBA16_FLOAT, w, h, 1, 1);
         outHudless = gpu.createTexture("RTBridge HDR HUD-less output", outUsage, GpuFormat.RGBA16_FLOAT, w, h, 1, 1);
+        outCropped = gpu.createTexture("RTBridge HDR cropped output", outUsage, GpuFormat.RGBA16_FLOAT, w, h, 1, 1);
         outView = viewOf(out);
         texW = w;
         texH = h;
     }
 
-    private static void copy(VkCommandBuffer cb, VulkanGpuTexture src, VulkanGpuTexture dst) {
+    static void copy(VkCommandBuffer cb, VulkanGpuTexture src, VulkanGpuTexture dst) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkImageCopy.Buffer region = VkImageCopy.calloc(1, stack);
             region.get(0).srcSubresource(s -> s.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).layerCount(1))
@@ -343,7 +369,7 @@ public final class Hdr {
     }
 
     /** Everything before -> everything after (a handful per frame; keeps the ordering with Minecraft's own work simple). */
-    private static void fullBarrier(VkCommandBuffer cb) {
+    static void fullBarrier(VkCommandBuffer cb) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkMemoryBarrier.Buffer mb = VkMemoryBarrier.calloc(1, stack).sType$Default()
                     .srcAccessMask(VK_ACCESS_MEMORY_WRITE_BIT).dstAccessMask(VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
@@ -360,8 +386,8 @@ public final class Hdr {
             LongBuffer o = stack.mallocLong(1);
             check(vkCreateShaderModule(dev, VkShaderModuleCreateInfo.calloc(stack).sType$Default().pCode(spirv), null, o), "vkCreateShaderModule");
             shaderModule = o.get(0);
-            VkDescriptorSetLayoutBinding.Buffer b = VkDescriptorSetLayoutBinding.calloc(5, stack);
-            for (int i = 0; i < 5; i++) {
+            VkDescriptorSetLayoutBinding.Buffer b = VkDescriptorSetLayoutBinding.calloc(6, stack);
+            for (int i = 0; i < 6; i++) {
                 b.get(i).binding(i).descriptorCount(1).stageFlags(VK_SHADER_STAGE_COMPUTE_BIT)
                         .descriptorType(i == 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
             }
@@ -388,7 +414,7 @@ public final class Hdr {
         }
     }
 
-    private static void check(int r, String what) {
+    static void check(int r, String what) {
         if (r != VK_SUCCESS) throw new IllegalStateException(what + " failed: " + r);
     }
 

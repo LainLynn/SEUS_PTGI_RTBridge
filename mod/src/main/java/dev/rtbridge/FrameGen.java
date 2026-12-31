@@ -26,6 +26,8 @@ import org.joml.Vector3d;
  * Per frame: DLSS pass -> {@link #onDlssPass} (depth copy, MV/jitter), Iris final pass -> {@link #afterFinalPass}
  * (HUD-less copy), acquire -> {@link #beginFrame}, blit -> {@link #handoff},
  * present -> {@link #queuePresent}.
+ *
+ * Frame Warp ({@link FrameWarp}) uses the same captures and present thread, also with Frame Generation off.
  */
 final class FrameGen {
     private static final int MAX_CONSECUTIVE_FAILURES = 5;
@@ -80,6 +82,11 @@ final class FrameGen {
         };
     }
 
+    /** The present thread shows the frames: for Frame Generation, Frame Warp or both. */
+    private boolean active() {
+        return enabled() || (FrameWarp.wanted() && failures < MAX_CONSECUTIVE_FAILURES);
+    }
+
     private long commandBuffer() {
         return ((VulkanCommandEncoderAccessor) device.createCommandEncoder()).rtBridge$commandBuffer().address();
     }
@@ -87,7 +94,7 @@ final class FrameGen {
     /** From the DLSS pass: keep depth (copied) and the motion vectors / jitter for this frame. */
     void onDlssPass(VulkanGpuTexture depth, VulkanGpuTextureView mv, int renderW, int renderH, int baseX, int baseY,
                     float jitterX, float jitterY, float mvScaleX, float mvScaleY, boolean depthInverted) {
-        if (!enabled()) return;
+        if (!active()) return;
         int r = bridge.fgCaptureDepth(commandBuffer(), depth.vkImage(), VulkanConst.toVk(depth.getFormat()), renderW, renderH, baseX, baseY);
         if (r != NativeBridge.NGX_SUCCESS) {
             fail("depth capture failed: 0x" + Integer.toHexString(r) + " " + bridge.lastError());
@@ -113,13 +120,13 @@ final class FrameGen {
 
     /** After Iris's final pass, before the HUD: keep a HUD-less copy of the frame. */
     void afterFinalPass() {
-        if (!enabled() || !dlssThisFrame || Hdr.active()) return; // HDR: the HUD-less image comes from Hdr at the blit
+        if (!active() || !dlssThisFrame || Hdr.active()) return; // HDR: the HUD-less image comes from Hdr at the blit
         capture(Minecraft.getInstance().gameRenderer.mainRenderTarget().getColorTexture());
     }
 
     /** HDR: the PQ encoded frame without the HUD (same format as the frame FG gets). */
     void captureHudless(GpuTexture hudless) {
-        if (!enabled() || !dlssThisFrame) return;
+        if (!active() || !dlssThisFrame) return;
         capture(hudless);
     }
 
@@ -146,15 +153,16 @@ final class FrameGen {
     private boolean presenterStarted;
     private int pendingSlot = -1;
     private boolean pendingHasGen;
+    private boolean lastWide;
     private long lastStatsLog = System.currentTimeMillis();
     private long lastPresentedCount, lastSkippedCount;
 
     /** Frame start (instead of Minecraft's acquire): decide who presents this frame. */
     boolean beginFrame() {
-        boolean want = enabled() && RTBridge.presentQueueFamily() >= 0;
+        boolean want = active() && RTBridge.presentQueueFamily() >= 0;
         if (want && !presenterStarted) {
             presenterStarted = bridge.fgpStart(RTBridge.presentQueueFamily(), RTBridge.presentQueueIndex(), Reflex.available) == 1;
-            if (presenterStarted) RTBridge.LOGGER.info("[RTBridge] Frame Generation present thread started (queue family {}, index {})",
+            if (presenterStarted) RTBridge.LOGGER.info("[RTBridge] Present thread started (queue family {}, index {})",
                     RTBridge.presentQueueFamily(), RTBridge.presentQueueIndex());
             else fail("could not start the present thread: " + bridge.lastError());
             want = presenterStarted;
@@ -184,7 +192,16 @@ final class FrameGen {
                 return;
             }
             pendingSlot = slot;
-            pendingHasGen = generate(source, gen[0], gen[1]);
+            boolean warp = FrameWarp.capture(commandBuffer(), slot, dlssThisFrame && hudlessThisFrame);
+            boolean wide = FrameWarp.shown() < 1f;
+            if (wide != lastWide) needReset = true; // (Frame Generation gets other pictures from here on)
+            lastWide = wide;
+            if (wide && !warp) { // only the warp can show a generated wide picture
+                skipFrame();
+                needReset = true;
+            } else {
+                pendingHasGen = generate(source, gen[0], gen[1], wide);
+            }
         } catch (Throwable t) {
             fail("handoff failed: " + t);
         }
@@ -245,14 +262,17 @@ final class FrameGen {
         double secs = (now - lastStatsLog) / 1000.0;
         lastStatsLog = now;
         long[] st = bridge.fgpStats();
-        RTBridge.LOGGER.info("[RTBridge] Frame Generation presenting {} fps ({} generated frames skipped to catch up), frame interval {} ms",
+        RTBridge.LOGGER.info("[RTBridge] Presenting {} fps ({} generated frames skipped to catch up), frame interval {} ms",
                 String.format("%.1f", (st[0] - lastPresentedCount) / secs), st[1] - lastSkippedCount, String.format("%.2f", st[2] / 1000.0));
         lastPresentedCount = st[0];
         lastSkippedCount = st[1];
     }
 
-    /** Runs FG for this frame into (outImage, outView). True if a frame was generated. */
-    private boolean generate(GpuTextureView source, long outImage, long outView) {
+    /**
+     * Runs FG for this frame into (outImage, outView). True if a frame was generated.
+     * wide: from the uncropped pictures without the HUD (Frame Warp crops the result and adds the HUD).
+     */
+    private boolean generate(GpuTextureView source, long outImage, long outView, boolean wide) {
         boolean ran = dlssThisFrame;
         boolean hadHudless = hudlessThisFrame;
         dlssThisFrame = false;
@@ -325,7 +345,7 @@ final class FrameGen {
             long[] h = {cmd, st.vkImage(), sv.vkImageView(), mvImage, mvView, outImage, outView};
             int[] in = {VulkanConst.toVk(st.getFormat()), st.getWidth(0), st.getHeight(0), mvFormat, mvW, mvH,
                     renderW, renderH, baseX, baseY, needReset ? 1 : 0, depthInverted ? 1 : 0,
-                    0, hadHudless ? 1 : 0, 0};
+                    0, hadHudless ? 1 : 0, wide ? 1 : 0};
             boolean fsr = useFsr();
             if (fsr != lastBackendFsr || !loggedBackend) {
                 if (loggedBackend) in[10] = 1; // switching between DLSS and FSR: no shared history

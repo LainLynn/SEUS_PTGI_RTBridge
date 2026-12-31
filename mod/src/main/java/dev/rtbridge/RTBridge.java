@@ -166,6 +166,7 @@ public final class RTBridge {
             DlssConfig config = DlssConfig.instance();
             frameGen = new FrameGen(b, device, config);
             Reflex.init(device, config);
+            FrameWarp.init(b, config);
             frame = new DlssFrame(b, device, config, frameGen);
 
             int[] caps = b.queryCaps();
@@ -186,6 +187,7 @@ public final class RTBridge {
     public static void onDeviceClosing(VulkanDevice device) {
         if (!initialized || bridge == null) return;
         try {
+            FrameWarp.stop();
             frame = null;
             frameGen = null;
             bridge.shutdown(device.vkDevice().address());
@@ -219,9 +221,10 @@ public final class RTBridge {
 
     /** Hook: Iris final pass finished (world done, HUD not drawn yet). */
     public static void afterFinalPass() {
-        Hdr.afterFinalPass();
         FrameGen f = frameGen;
-        if (f != null) f.afterFinalPass();
+        if (f != null) f.afterFinalPass(); // (the whole picture)
+        FrameWarp.crop();
+        Hdr.afterFinalPass();
     }
 
     // Extra queue (graphics family) reserved at device creation for the Frame Generation present thread.
@@ -338,6 +341,7 @@ public final class RTBridge {
     public static void hdrOnDeviceClosing() {
         try {
             Hdr.destroy();
+            Overscan.destroy();
         } catch (Throwable t) {
             LOGGER.warn("[RTBridge] HDR cleanup failed: {}", t.toString());
         }

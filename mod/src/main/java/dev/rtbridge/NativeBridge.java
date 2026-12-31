@@ -39,6 +39,7 @@ final class NativeBridge {
     private final MethodHandle readFgGpuTimeUs;
     private final MethodHandle setMainQueue, fgpInvalidateSwapchain;
     private final MethodHandle fgpStart, fgpStop, fgpDrain, fgpPrepare, fgpQueue, fgpTakeError, fgpStats;
+    private final MethodHandle fwShader, fwMouseStart, fwMouseStop, fwMouseAdd, fwMouseTotal, fwMousePredict, fwCapture, fwStats;
     // Generous fixed-size scratch arrays for dlss_evaluate_frame (checked in evaluateFrame).
     private static final int MAX_FRAME_HANDLES = 32, MAX_FRAME_INTS = 64, MAX_FRAME_FLOATS = 16;
     private final Arena frameArena = Arena.ofShared();
@@ -47,6 +48,7 @@ final class NativeBridge {
     private final MemorySegment frameFloats = frameArena.allocate(ValueLayout.JAVA_FLOAT, MAX_FRAME_FLOATS);
     private final MemorySegment fgHandles = frameArena.allocate(ValueLayout.JAVA_LONG, 8);
     private final MemorySegment fgInts = frameArena.allocate(JAVA_INT, 32);
+    private final MemorySegment fwValues = frameArena.allocate(ValueLayout.JAVA_DOUBLE, 19);
     private final MemorySegment fgFloats = frameArena.allocate(ValueLayout.JAVA_FLOAT, 96);
 
     NativeBridge(Path library) {
@@ -82,6 +84,14 @@ final class NativeBridge {
                 ValueLayout.JAVA_LONG, JAVA_INT, ValueLayout.JAVA_LONG, JAVA_INT, JAVA_INT, ValueLayout.JAVA_LONG));
         fgpTakeError = bind(linker, lib, "dlss_fgp_take_error", FunctionDescriptor.of(JAVA_INT));
         fgpStats = bind(linker, lib, "dlss_fgp_stats", FunctionDescriptor.ofVoid(ADDRESS));
+        fwShader = bind(linker, lib, "dlss_fw_shader", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
+        fwMouseStart = bind(linker, lib, "dlss_fw_mouse_start", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+        fwMouseStop = bind(linker, lib, "dlss_fw_mouse_stop", FunctionDescriptor.ofVoid());
+        fwMouseAdd = bind(linker, lib, "dlss_fw_mouse_add", FunctionDescriptor.ofVoid(ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_DOUBLE));
+        fwMouseTotal = bind(linker, lib, "dlss_fw_mouse_total", FunctionDescriptor.ofVoid(ADDRESS));
+        fwMousePredict = bind(linker, lib, "dlss_fw_mouse_predict", FunctionDescriptor.ofVoid(ValueLayout.JAVA_DOUBLE, ADDRESS));
+        fwCapture = bind(linker, lib, "dlss_fw_capture", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS, ValueLayout.JAVA_LONG, JAVA_INT));
+        fwStats = bind(linker, lib, "dlss_fw_stats", FunctionDescriptor.ofVoid(ADDRESS));
     }
 
     /** See dlss_evaluate_frame in rtbridge.cpp for the array layouts. Render thread only. */
@@ -194,6 +204,61 @@ final class NativeBridge {
             fgpStats.invokeExact(out);
             return out.toArray(ValueLayout.JAVA_LONG);
         });
+    }
+
+    // ---- Frame Warp (frame_warp.inc); main thread only ----
+
+    void fwShader(long spirv, int bytes) {
+        callInt(() -> (int) fwShader.invokeExact(ptr(spirv), bytes));
+    }
+
+    /** True if the native mouse thread runs; otherwise pass the game's mouse events to {@link #fwMouseAdd}. */
+    boolean fwMouseStart(long waylandDisplay) {
+        return callInt(() -> (int) fwMouseStart.invokeExact(ptr(waylandDisplay))) == 1;
+    }
+
+    void fwMouseStop() {
+        run(() -> {
+            fwMouseStop.invokeExact();
+        });
+    }
+
+    void fwMouseAdd(double dx, double dy) {
+        run(() -> {
+            fwMouseAdd.invokeExact(dx, dy);
+        });
+    }
+
+    /** out: total x, total y, milliseconds since the last motion, milliseconds from a frame's camera to its warp. */
+    void fwMouseTotal(double[] out) {
+        run(() -> {
+            fwMouseTotal.invokeExact(fwValues);
+        });
+        MemorySegment.copy(fwValues, ValueLayout.JAVA_DOUBLE, 0, out, 0, 4);
+    }
+
+    /** out: the totals expected in aheadMs. */
+    void fwMousePredict(double aheadMs, double[] out) {
+        run(() -> {
+            fwMousePredict.invokeExact(aheadMs, fwValues);
+        });
+        MemorySegment.copy(fwValues, ValueLayout.JAVA_DOUBLE, 0, out, 0, 2);
+    }
+
+    /** See dlss_fw_capture for the 19 values. cropped: the picture before the HUD if the frame has a hidden margin, else 0. */
+    int fwCapture(long cmd, int slot, double[] values, long cropped, int croppedFormat) {
+        MemorySegment.copy(values, 0, fwValues, ValueLayout.JAVA_DOUBLE, 0, 19);
+        return callInt(() -> (int) fwCapture.invokeExact(ptr(cmd), slot, fwValues, cropped, croppedFormat));
+    }
+
+    /** {pictures warped, average degrees, average ms newer than the game's input, GPU ms per warp} */
+    double[] fwStats() {
+        run(() -> {
+            fwStats.invokeExact(fwValues);
+        });
+        double[] out = new double[4];
+        MemorySegment.copy(fwValues, ValueLayout.JAVA_DOUBLE, 0, out, 0, 4);
+        return out;
     }
 
     float readFgGpuTimeUs() {

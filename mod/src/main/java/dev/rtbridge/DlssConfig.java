@@ -37,6 +37,19 @@ final class DlssConfig {
             # NVIDIA Reflex (lower input latency, especially with Frame Generation): off, on or boost.
             reflex=on
 
+            # Frame Warp (like NVIDIA Reflex 2): just before a frame is shown, it is turned to where the mouse points by
+            # then, so looking around feels faster than the frame rate. Works with and without Frame Generation, in
+            # first person, while DLSS is running. The turn fades out towards the picture's edge. Off or on.
+            frameWarp=off
+
+            # Frame Warp: how much of the time until a frame is shown it is drawn ahead of, by the mouse's current speed
+            # (0 .. 1.5). Less leaves more to the warp (stretched edges on turns), more overshoots when the mouse stops.
+            frameWarpAhead=0.9
+
+            # Frame Warp: hidden margin around the picture, in percent (0 .. 30). The world is rendered that much wider than
+            # shown, so turns bring in real picture at the edges. The picture gets softer by the same amount.
+            frameWarpMargin=15
+
             # Hardware ray tracing (experimental, work in progress): off, on, debug or shadows.
             # on/debug turn on the GPU's ray tracing features and build the loaded terrain into ray tracing
             # structures on the RT cores. Switching between off and on/debug needs a game restart.
@@ -174,6 +187,9 @@ final class DlssConfig {
     int frameGeneration;
     /** 0 = off, 1 = on, 2 = on + boost */
     int reflex;
+    boolean frameWarp;
+    float frameWarpAhead = 0.9f;
+    int frameWarpMargin = 15;
     boolean logTiming;
     /** 0 = off, 1 = on, 2 = debug view */
     int rayTracing;
@@ -229,6 +245,9 @@ final class DlssConfig {
         text = setLine(text, "entityMask", Boolean.toString(entityMask));
         text = setLine(text, "frameGeneration", new String[]{"off", "on", "dlss", "fsr"}[frameGeneration]);
         text = setLine(text, "reflex", new String[]{"off", "on", "boost"}[reflex]);
+        text = setLine(text, "frameWarp", frameWarp ? "on" : "off");
+        text = setLine(text, "frameWarpAhead", Float.toString(frameWarpAhead));
+        text = setLine(text, "frameWarpMargin", Integer.toString(frameWarpMargin));
         text = setLine(text, "rayTracing", RAY_TRACING_NAMES[rayTracing]);
         text = setLine(text, "rtSunRadius", Float.toString(rtSunRadius));
         text = setLine(text, "rtTorchShadows", Boolean.toString(rtTorchShadows));
@@ -300,6 +319,9 @@ final class DlssConfig {
                 case "boost" -> 2;
                 default -> 0;
             };
+            frameWarp = bool(p, "frameWarp", false);
+            frameWarpAhead = floatIn(p, "frameWarpAhead", 0.9f, 0f, 1.5f);
+            frameWarpMargin = Math.round(floatIn(p, "frameWarpMargin", 15f, 0f, 30f));
             logTiming = bool(p, "logTiming", false);
             boolean rtWasOn = rayTracing != 0;
             String rtValue = p.getProperty("rayTracing", "on").trim().toLowerCase();
@@ -404,9 +426,9 @@ final class DlssConfig {
                     }
                 });
             }
-            RTBridge.LOGGER.info("[RTBridge] Config loaded: enabled={} preset={} rrPreset={} entityMask={} frameGeneration={} reflex={} rayTracing={} logTiming={}",
+            RTBridge.LOGGER.info("[RTBridge] Config loaded: enabled={} preset={} rrPreset={} entityMask={} frameGeneration={} reflex={} frameWarp={} rayTracing={} logTiming={}",
                     enabled, presetName, rrPresetName, entityMask, new String[]{"off", "on", "dlss", "fsr"}[frameGeneration],
-                    new String[]{"off", "on", "boost"}[reflex], RAY_TRACING_NAMES[rayTracing], logTiming);
+                    new String[]{"off", "on", "boost"}[reflex], frameWarp ? "on" : "off", RAY_TRACING_NAMES[rayTracing], logTiming);
             return true;
         } catch (IOException | RuntimeException e) {
             RTBridge.LOGGER.warn("[RTBridge] Could not read {}: {}", file, e.toString());

@@ -89,6 +89,34 @@ public final class SodiumOptions implements ConfigEntryPoint {
                 .setBinding(v -> config.reflex = v.ordinal(), () -> ReflexMode.values()[config.reflex])
                 .setStorageHandler(config::save));
 
+        frames.addOption(builder.createBooleanOption(id("frame_warp"))
+                .setName(text("Frame Warp (Reflex 2)"))
+                .setTooltip(text("Turns each frame to the newest mouse position just before it is shown, so looking around "
+                        + "feels faster than the frame rate. First person only, needs DLSS running. "
+                        + "See Draw ahead and Hidden margin below for the edges of the picture."))
+                .setImpact(OptionImpact.LOW)
+                .setDefaultValue(false)
+                .setBinding(v -> config.frameWarp = v, () -> config.frameWarp)
+                .setStorageHandler(config::save));
+        frames.addOption(builder.createIntegerOption(id("frame_warp_ahead"))
+                .setName(text("Frame Warp: Draw ahead"))
+                .setTooltip(text("Draws each frame from where the mouse should point by the time it is shown, so Frame Warp has less "
+                        + "to correct. Lower: more stretching at the edges while turning. Higher: overshoots when you stop suddenly."))
+                .setRange(0, 150, 5)
+                .setValueFormatter(v -> text(v == 0 ? "Off" : v + "%"))
+                .setDefaultValue(90)
+                .setBinding(v -> config.frameWarpAhead = v / 100f, () -> Math.round(config.frameWarpAhead * 20f) * 5)
+                .setStorageHandler(config::save));
+        frames.addOption(builder.createIntegerOption(id("frame_warp_margin"))
+                .setName(text("Frame Warp: Hidden margin"))
+                .setTooltip(text("Renders the world this much wider than shown, so turning brings real picture into view at the edges "
+                        + "instead of stretching them. Higher: cleaner edges, but a softer picture."))
+                .setRange(0, 30, 1)
+                .setValueFormatter(v -> text(v == 0 ? "Off" : v + "%"))
+                .setDefaultValue(15)
+                .setBinding(v -> config.frameWarpMargin = v, () -> config.frameWarpMargin)
+                .setStorageHandler(config::save));
+
         OptionGroupBuilder debug = builder.createOptionGroup().setName(text("Diagnostics"));
         debug.addOption(builder.createBooleanOption(id("log_timing"))
                 .setName(text("Log timings"))

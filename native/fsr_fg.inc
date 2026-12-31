@@ -192,7 +192,7 @@ EXPORT int fsr_fg_frame(const uint64_t *handles, const int32_t *ints, const floa
                                       sampled | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, FFX_RESOURCE_USAGE_DEPTHTARGET, L"RTBridge_Depth");
         FfxResource mv = fsrImport(reinterpret_cast<VkImage>(handles[3]), static_cast<VkFormat>(ints[3]), ints[4], ints[5], sampled,
                                    FFX_RESOURCE_USAGE_READ_ONLY, L"RTBridge_MotionVectors");
-        FfxResource backbuffer = fsrImport(reinterpret_cast<VkImage>(handles[1]), bbFmt, bbW, bbH, sampled, FFX_RESOURCE_USAGE_READ_ONLY,
+        FfxResource backbuffer = fsrImport(ints[14] && hudless ? g_fgHudless.image : reinterpret_cast<VkImage>(handles[1]), bbFmt, bbW, bbH, sampled, FFX_RESOURCE_USAGE_READ_ONLY,
                                            L"RTBridge_Backbuffer");
         FfxResource hud = hudless ? fsrImport(g_fgHudless.image, g_fgHudless.format, g_fgHudless.w, g_fgHudless.h, sampled,
                                               FFX_RESOURCE_USAGE_READ_ONLY, L"RTBridge_HudLess")

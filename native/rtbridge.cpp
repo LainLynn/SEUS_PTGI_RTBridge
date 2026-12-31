@@ -1,6 +1,6 @@
 // Thin C ABI over the NVIDIA NGX (DLSS) SDK, called from Java via the FFM API: discovery, init and capability
 // queries; per frame DLSS Super Resolution / Ray Reconstruction (dlss_evaluate_frame) and Frame Generation (DLSS or
-// AMD FSR, fsr_fg.inc) with its own present thread.
+// AMD FSR, fsr_fg.inc) with its own present thread, which also does Frame Warp (frame_warp.inc).
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -23,9 +23,11 @@
 #include <cwchar>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <thread>
+#include <type_traits>
 #include <functional>
 #include <initializer_list>
 #include <limits>
@@ -36,7 +38,12 @@
 #ifdef _WIN32
 #define EXPORT extern "C" __declspec(dllexport)
 #else
+#include <cerrno>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
+#include <unistd.h>
 #define EXPORT extern "C" __attribute__((visibility("default")))
 #endif
 
@@ -544,6 +551,7 @@ void releaseRRFeature() {
 
 void fgpStopLocked();
 void fsrDestroy(); // fsr_fg.inc
+void warpDestroyPipeline(); // frame_warp.inc
 
 void releaseAllFrameResources() {
     fgpStopLocked();
@@ -559,6 +567,7 @@ void releaseAllFrameResources() {
     destroyOwned(g_fgHudless);
     destroyOwned(g_fgInterp);
     fsrDestroy();
+    warpDestroyPipeline();
     if (g_frame.params) NVSDK_NGX_VULKAN_DestroyParameters(g_frame.params);
     g_frame.params = nullptr;
 }
@@ -1018,7 +1027,8 @@ EXPORT int dlss_fg_capture_depth(VkCommandBuffer cb, VkImage depthImage, int for
     if (!g_initialized) return static_cast<int>(NVSDK_NGX_Result_FAIL_NotInitialized);
     const VkFormat fmt = static_cast<VkFormat>(format);
     int c = ensureOwned(g_fgDepth, fmt, renderW, renderH,
-                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                         VK_IMAGE_ASPECT_DEPTH_BIT);
     if (c < 0) return fail("could not create FG depth copy");
     if (c == 1) transitionToGeneral(cb, g_fgDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -1058,7 +1068,7 @@ EXPORT int dlss_fg_capture_hudless(VkCommandBuffer cb, VkImage src, int format, 
 //              receive the generated frame; if 0, an internal image is used
 // ints:    [0] backbufferFmt [1] backbufferW [2] backbufferH [3] mvFmt [4] mvW [5] mvH [6] renderW [7] renderH
 //          [8] mvBaseX [9] mvBaseY [10] reset [11] depthInverted [12] show (copy generated frame over the backbuffer)
-//          [13] useHudless [14] depthFmt
+//          [13] useHudless [14] the HUD-less picture is the backbuffer too (Frame Warp's hidden margin)
 // floats:  as fgEvaluateImpl (84 values)
 EXPORT int dlss_fg_frame(const uint64_t *handles, const int32_t *ints, const float *floats) {
     return onBigStack([&]() -> int {
@@ -1080,7 +1090,9 @@ EXPORT int dlss_fg_frame(const uint64_t *handles, const int32_t *ints, const flo
 
         g_frame.fgTiming.begin(cb); // (FG + the optional copy)
 
-        uint64_t h[12] = {handles[0], handles[1], handles[2], reinterpret_cast<uint64_t>(g_fgDepth.image), handles[3], handles[4],
+        const bool wide = ints[14] && g_fgHudless.image;
+        uint64_t h[12] = {handles[0], wide ? reinterpret_cast<uint64_t>(g_fgHudless.image) : handles[1],
+                          wide ? reinterpret_cast<uint64_t>(g_fgHudless.view) : handles[2], reinterpret_cast<uint64_t>(g_fgDepth.image), handles[3], handles[4],
                           outImage, outView,
                           ints[13] && g_fgHudless.image ? reinterpret_cast<uint64_t>(g_fgHudless.image) : 0,
                           ints[13] && g_fgHudless.image ? reinterpret_cast<uint64_t>(g_fgHudless.view) : 0, 0, 0};
@@ -1109,6 +1121,7 @@ EXPORT int dlss_fg_frame(const uint64_t *handles, const int32_t *ints, const flo
 }
 
 #include "fsr_fg.inc"
+#include "frame_warp.inc"
 
 // ---------------------------------------------------------------------------------------------
 // Frame Generation present thread (stage 4)
@@ -1116,6 +1129,8 @@ EXPORT int dlss_fg_frame(const uint64_t *handles, const int32_t *ints, const flo
 // next to it) inside Minecraft's command buffer, then queues the slot. This thread, on its own queue, waits
 // GPU-side for Minecraft's timeline semaphore, presents the generated frame, waits half a frame interval,
 // then presents the real frame. Swapchain waits never block the render thread.
+// With Frame Warp it also runs without Frame Generation (real frames only): each picture is held until the GPU has
+// finished it, then turned to the mouse's newest position and presented.
 // ---------------------------------------------------------------------------------------------
 namespace {
 struct FgpJob {
@@ -1124,6 +1139,7 @@ struct FgpJob {
     VkSemaphore timeline;
     uint64_t value;
     bool hasGen;
+    bool warp; // Fgp::warp[slot] and its images are filled in
     VkSwapchainKHR swapchain;
     uint32_t w, h;
 };
@@ -1150,6 +1166,13 @@ struct Fgp {
     std::vector<VkSemaphore> done;
     OwnedImage real[SLOTS], gen[SLOTS];
     bool slotBusy[SLOTS] = {};
+    // Frame Warp: what each slot's frame was rendered with, its picture without the HUD and its depth; the output
+    // (one is enough: only this thread's queue uses it, one present after the other).
+    WarpFrame warp[SLOTS];
+    OwnedImage hudless[SLOTS], depth[SLOTS], cropped[SLOTS], warpOut; // cropped: only with a hidden margin
+    GpuTimer warpTiming; // (under m)
+    uint64_t warped = 0; // statistics since the last dlss_fw_stats, under m
+    double warpDegrees = 0, warpNewerMs = 0;
     int nextSlot = 0;
     std::atomic<int> lastError{0};
     // Set when the current swapchain reports out-of-date/suboptimal/timeout: further frames for it are dropped
@@ -1170,6 +1193,37 @@ void fgpDestroySwapchainState() {
     g_fgp.done.clear();
     g_fgp.images.clear();
     g_fgp.swapchain = VK_NULL_HANDLE;
+}
+
+// Frame Warp, on the present thread once the swapchain image is there: wait for the GPU to finish the frame (sampling
+// the mouse any earlier would only make it older), then work out the turn. False: present the picture as it is.
+bool fgpWarpTarget(const FgpJob &job, bool real, WarpPush &push) {
+    Fgp &F = g_fgp;
+    VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+    wi.semaphoreCount = 1;
+    wi.pSemaphores = &job.timeline;
+    wi.pValues = &job.value;
+    if (vkWaitSemaphores(g_device, &wi, 250000000ull /* 250 ms */) != VK_SUCCESS) return false;
+    const WarpFrame &f = F.warp[job.slot];
+    double x, y;
+    {
+        std::lock_guard<std::mutex> lock(g_mouse.m);
+        x = g_mouse.x;
+        y = g_mouse.y;
+    }
+    if (real) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f.sampled).count();
+        const double before = g_warpReachMs.load();
+        if (ms < 120.0) g_warpReachMs = before == 0.0 ? ms : before + (ms - before) * 0.05;
+    }
+    double degrees = 0;
+    if (!warpTarget(f, x, y, !real, push, &degrees)) return false;
+    if (degrees < WARP_MIN_DEGREES) return true; // (cropped only: not a turn to count)
+    std::lock_guard<std::mutex> lock(F.m);
+    F.warped++;
+    F.warpDegrees += degrees;
+    F.warpNewerMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f.sampled).count();
+    return true;
 }
 
 // Presents one image; returns the fence of its submission (or VK_NULL_HANDLE on failure, error in lastError).
@@ -1203,12 +1257,27 @@ VkFence fgpPresent(const FgpJob &job, VkImage src, uint32_t srcW, uint32_t srcH,
         F.swapchainBroken = true;
         return VK_NULL_HANDLE;
     }
+    WarpPush push;
+    const bool warp = job.warp && fgpWarpTarget(job, real, push);
+    // (a generated frame with a hidden margin cannot be shown as it is)
+    if (!warp && !real && job.warp && F.warp[job.slot].shown < 1.0) src = F.real[job.slot].image;
     vkResetFences(g_device, 1, &F.fences[r]);
     VkCommandBuffer cb = F.cbs[r];
     vkResetCommandBuffer(cb, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cb, &bi);
+    if (warp) {
+        const int s = job.slot;
+        std::lock_guard<std::mutex> lock(F.m);
+        F.warpTiming.begin(cb);
+        // (without Frame Generation the gen image is never written; the shader does not read it then)
+        warpRecord(cb, F.hudless[s].view, F.real[s].view, F.gen[s].view, F.depth[s].view, F.warpOut.view,
+                   F.warp[s].shown < 1.0 ? F.cropped[s].view : F.hudless[s].view, push, srcW, srcH,
+                   F.depth[s].w, F.depth[s].h);
+        F.warpTiming.end(cb);
+        src = F.warpOut.image;
+    }
     VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1238,7 +1307,8 @@ VkFence fgpPresent(const FgpJob &job, VkImage src, uint32_t srcW, uint32_t srcH,
     // Wait for the swapchain image and (GPU-side) for Minecraft's frame submission via its timeline semaphore.
     VkSemaphore waits[2] = {F.acquired[r], job.timeline};
     const uint64_t waitValues[2] = {0, job.value};
-    const VkPipelineStageFlags stages[2] = {VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT};
+    const VkPipelineStageFlags stages[2] = {VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                            VK_PIPELINE_STAGE_TRANSFER_BIT | (warp ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0u)};
     const uint64_t signalValue = 0;
     VkTimelineSemaphoreSubmitInfo tsi{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     tsi.waitSemaphoreValueCount = 2;
@@ -1313,11 +1383,12 @@ void fgpThreadMain() {
         }
         VkFence last = VK_NULL_HANDLE;
         if (job.hasGen && !backlog) {
-            const auto t0 = std::chrono::steady_clock::now();
+            auto t0 = std::chrono::steady_clock::now();
             last = fgpPresent(job, F.gen[job.slot].image, F.gen[job.slot].w, F.gen[job.slot].h,
                               job.presentId ? job.presentId - 1 : 0, false);
             // Pacing: the real frame goes out half a (rendered) frame interval after the generated one.
             if (last) {
+                if (job.warp) t0 = std::chrono::steady_clock::now(); // (the present waited for the GPU itself)
                 const auto target = t0 + std::chrono::microseconds(static_cast<int64_t>(intervalMs * 500.0));
                 std::this_thread::sleep_until(target);
             }
@@ -1358,8 +1429,14 @@ void fgpStopLocked() {
     for (int i = 0; i < Fgp::SLOTS; ++i) {
         destroyOwned(F.real[i]);
         destroyOwned(F.gen[i]);
+        destroyOwned(F.hudless[i]);
+        destroyOwned(F.depth[i]);
+        destroyOwned(F.cropped[i]);
+        F.warp[i] = WarpFrame{};
         F.slotBusy[i] = false;
     }
+    destroyOwned(F.warpOut);
+    F.warpTiming.destroy();
     F.jobs.clear();
     F.stop = false;
     F.busy = false;
@@ -1438,7 +1515,8 @@ EXPORT int dlss_fgp_prepare(VkCommandBuffer cb, VkImage src, int format, int w, 
         if (!F.cv.wait_for(lock, std::chrono::milliseconds(500), [slot] { return !g_fgp.slotBusy[slot]; })) return -1;
     }
     const VkFormat fmt = static_cast<VkFormat>(format);
-    int c1 = ensureOwned(F.real[slot], fmt, w, h, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    int c1 = ensureOwned(F.real[slot], fmt, w, h,
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     int c2 = ensureOwned(F.gen[slot], fmt, w, h,
                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     if (c1 < 0 || c2 < 0) return fail("could not create frame ring images", -1);
@@ -1454,10 +1532,73 @@ EXPORT int dlss_fgp_prepare(VkCommandBuffer cb, VkImage src, int format, int w, 
         std::lock_guard<std::mutex> lock(F.m);
         F.slotBusy[slot] = true;
     }
+    F.warp[slot].valid = false;
     F.nextSlot = (slot + 1) % Fgp::SLOTS;
     out[0] = reinterpret_cast<uint64_t>(F.gen[slot].image);
     out[1] = reinterpret_cast<uint64_t>(F.gen[slot].view);
     return slot;
+}
+
+// Render thread, after dlss_fgp_prepare (same command buffer): keep what Frame Warp needs of this frame in its slot.
+// Needs this frame's dlss_fg_capture_depth and dlss_fg_capture_hudless.
+// v: [0..8] world direction -> clip x, y, w (row-major) [9] yaw [10] pitch [11] previous yaw [12] previous pitch
+//    [13..14] the mouse total the camera contains [15..16] degrees per count (yaw, pitch) [17] age of that input (ms)
+//    [18] part of the rendered picture that is shown, per axis (below 1: it has a hidden margin)
+// cropped: with a margin, the picture as shown but before the HUD (same size and format as the one dlss_fgp_prepare got)
+EXPORT int dlss_fw_capture(VkCommandBuffer cb, int slot, const double *v, VkImage cropped, int croppedFormat) {
+    std::lock_guard<std::mutex> callLock(g_callMutex);
+    Fgp &F = g_fgp;
+    if (!F.started || slot < 0 || slot >= Fgp::SLOTS) return 0;
+    const OwnedImage &real = F.real[slot];
+    if (!g_fgDepth.image || !g_fgHudless.image || g_fgHudless.w != real.w || g_fgHudless.h != real.h)
+        return fail("Frame Warp: no matching HUD-less picture", 0);
+    if (warpEnsurePipeline() != 0) return 0;
+    if (F.warpOut.image && (F.warpOut.w != real.w || F.warpOut.h != real.h)) {
+        // Resized: the output is shared by all slots, so the present thread has to be done with it first.
+        std::unique_lock<std::mutex> lock(F.m);
+        if (!F.cv.wait_for(lock, std::chrono::milliseconds(500), [] { return g_fgp.jobs.empty() && !g_fgp.busy; }))
+            return fail("Frame Warp: present thread busy", 0);
+    }
+    const VkImageUsageFlags copyUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    const int c1 = ensureOwned(F.hudless[slot], g_fgHudless.format, real.w, real.h, copyUsage, VK_IMAGE_ASPECT_COLOR_BIT);
+    const int c2 = ensureOwned(F.depth[slot], g_fgDepth.format, g_fgDepth.w, g_fgDepth.h, copyUsage, VK_IMAGE_ASPECT_DEPTH_BIT);
+    const int c3 = ensureOwned(F.warpOut, VK_FORMAT_R16G16B16A16_SFLOAT, real.w, real.h,
+                               VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    const bool wide = v[18] < 1.0;
+    if (wide && !cropped) return fail("Frame Warp: no cropped picture", 0);
+    const int c4 = wide ? ensureOwned(F.cropped[slot], static_cast<VkFormat>(croppedFormat), real.w, real.h, copyUsage, VK_IMAGE_ASPECT_COLOR_BIT) : 0;
+    if (c1 < 0 || c2 < 0 || c3 < 0 || c4 < 0) return fail("Frame Warp: could not create its images", 0);
+    if (c4 == 1) transitionToGeneral(cb, F.cropped[slot].image, VK_IMAGE_ASPECT_COLOR_BIT);
+    if (c1 == 1) transitionToGeneral(cb, F.hudless[slot].image, VK_IMAGE_ASPECT_COLOR_BIT);
+    if (c2 == 1) transitionToGeneral(cb, F.depth[slot].image, VK_IMAGE_ASPECT_DEPTH_BIT);
+    if (c3 == 1) transitionToGeneral(cb, F.warpOut.image, VK_IMAGE_ASPECT_COLOR_BIT);
+    barrierBeforeDlss(cb);
+    VkImageCopy region{};
+    region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.extent = {real.w, real.h, 1};
+    vkCmdCopyImage(cb, g_fgHudless.image, VK_IMAGE_LAYOUT_GENERAL, F.hudless[slot].image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    if (wide) vkCmdCopyImage(cb, cropped, VK_IMAGE_LAYOUT_GENERAL, F.cropped[slot].image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+    region.extent = {g_fgDepth.w, g_fgDepth.h, 1};
+    vkCmdCopyImage(cb, g_fgDepth.image, VK_IMAGE_LAYOUT_GENERAL, F.depth[slot].image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    barrierAfterDlss(cb);
+    F.warp[slot] = warpFrameFrom(v);
+    return 1;
+}
+
+// out, over the presents since the last call: [0] pictures warped [1] average turn (degrees) [2] how much newer the
+// mouse input was than the game's (ms, average) [3] GPU time per warp (ms, -1: none)
+EXPORT void dlss_fw_stats(double *out) {
+    Fgp &F = g_fgp;
+    std::lock_guard<std::mutex> lock(F.m);
+    const double n = F.warped ? static_cast<double>(F.warped) : 1.0;
+    out[0] = static_cast<double>(F.warped);
+    out[1] = F.warpDegrees / n;
+    out[2] = F.warpNewerMs / n;
+    const float us = F.warpTiming.take();
+    out[3] = us < 0 ? -1.0 : us / 1000.0;
+    F.warped = 0;
+    F.warpDegrees = F.warpNewerMs = 0;
 }
 
 // Render thread, after Minecraft's submit: hand the slot to the present thread.
@@ -1478,7 +1619,7 @@ EXPORT int dlss_fgp_queue(int slot, uint64_t timeline, uint64_t value, int hasGe
         }
         F.lastQueued = now;
         F.haveLastQueued = true;
-        F.jobs.push_back(FgpJob{presentId, slot, reinterpret_cast<VkSemaphore>(timeline), value, hasGen != 0,
+        F.jobs.push_back(FgpJob{presentId, slot, reinterpret_cast<VkSemaphore>(timeline), value, hasGen != 0, F.warp[slot].valid,
                                 reinterpret_cast<VkSwapchainKHR>(swapchain), static_cast<uint32_t>(w), static_cast<uint32_t>(h)});
     }
     F.cv.notify_all();
