@@ -991,11 +991,11 @@ int fgEvaluateImpl(const uint64_t *handles, const int32_t *ints, const float *fl
     op.cameraAspectRatio = floats[79];
     op.jitterOffset[0] = floats[80];
     op.jitterOffset[1] = floats[81];
-    // floats[82..83] scale the motion vectors to render pixels (what DLSS-SR/RR and FSR take); DLSS-FG's mvecScale
-    // normalises them to [-1, 1] instead (Streamline: 1 / size for pixel motion vectors). The pixel scale made
-    // DLSS-FG's motion vectors render-width times too large.
-    op.mvecScale[0] = floats[82] / static_cast<float>(renderW);
-    op.mvecScale[1] = floats[83] / static_cast<float>(renderH);
+    // floats[82..83] scale the motion vectors to render pixels, the same as for DLSS-SR/RR and FSR. The SDK header
+    // speaks of "[-1, 1] range", but dividing by the render size makes DLSS-FG see (almost) no motion: it then relies on
+    // its optical flow alone, which mismatches repeating patterns (fences, bars). Measured with native/test/fg_fence_test.c.
+    op.mvecScale[0] = floats[82];
+    op.mvecScale[1] = floats[83];
     op.colorBuffersHDR = ints[17] != 0;
     op.depthInverted = ints[16] != 0;
     op.cameraMotionIncluded = true;
@@ -1142,6 +1142,7 @@ struct FgpJob {
     bool warp; // Fgp::warp[slot] and its images are filled in
     VkSwapchainKHR swapchain;
     uint32_t w, h;
+    std::chrono::steady_clock::time_point queued; // handed over (just after Minecraft's submit)
 };
 
 struct Fgp {
@@ -1182,6 +1183,12 @@ struct Fgp {
     // Reflex (VK_NV_low_latency2): our present queue is an out-of-band present queue.
     PFN_vkSetLatencyMarkerNV setLatencyMarker = nullptr;
     double intervalMs = 16.0;
+    // Pacing statistics since the last dlss_fgp_stats, under m: pairs shown, GPU done after the hand-off, generated -> real
+    uint64_t pairs = 0;
+    double gpuDoneMs = 0, gapMs = 0;
+    // evenness: how far the time between two pictures is from half the frame interval
+    uint64_t gaps = 0, gapsOff = 0;
+    double gapOffMs = 0;
     int outliers = 0;
     std::chrono::steady_clock::time_point lastQueued;
     bool haveLastQueued = false;
@@ -1195,15 +1202,20 @@ void fgpDestroySwapchainState() {
     g_fgp.swapchain = VK_NULL_HANDLE;
 }
 
-// Frame Warp, on the present thread once the swapchain image is there: wait for the GPU to finish the frame (sampling
-// the mouse any earlier would only make it older), then work out the turn. False: present the picture as it is.
-bool fgpWarpTarget(const FgpJob &job, bool real, WarpPush &push) {
-    Fgp &F = g_fgp;
+// Waits until the GPU has finished the frame (its real and its generated picture).
+bool fgpWaitGpu(const FgpJob &job) {
     VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wi.semaphoreCount = 1;
     wi.pSemaphores = &job.timeline;
     wi.pValues = &job.value;
-    if (vkWaitSemaphores(g_device, &wi, 250000000ull /* 250 ms */) != VK_SUCCESS) return false;
+    return vkWaitSemaphores(g_device, &wi, 250000000ull /* 250 ms */) == VK_SUCCESS;
+}
+
+// Frame Warp, on the present thread once the swapchain image is there: wait for the GPU to finish the frame (sampling
+// the mouse any earlier would only make it older), then work out the turn. False: present the picture as it is.
+bool fgpWarpTarget(const FgpJob &job, bool real, WarpPush &push) {
+    Fgp &F = g_fgp;
+    if (!fgpWaitGpu(job)) return false;
     const WarpFrame &f = F.warp[job.slot];
     double x, y;
     {
@@ -1367,6 +1379,7 @@ VkFence fgpPresent(const FgpJob &job, VkImage src, uint32_t srcW, uint32_t srcH,
 
 void fgpThreadMain() {
     Fgp &F = g_fgp;
+    auto lastPresent = std::chrono::steady_clock::now();
     for (;;) {
         FgpJob job;
         bool backlog;
@@ -1382,21 +1395,42 @@ void fgpThreadMain() {
             F.busy = true;
         }
         VkFence last = VK_NULL_HANDLE;
+        auto countGap = [&] {
+            const auto now = std::chrono::steady_clock::now();
+            const double gap = std::chrono::duration<double, std::milli>(now - lastPresent).count();
+            lastPresent = now;
+            if (!job.hasGen || gap > 200.0) return; // paused, minimised, just started
+            const double off = std::abs(gap - intervalMs * 0.5);
+            std::lock_guard<std::mutex> lock(F.m);
+            F.gaps++;
+            F.gapOffMs += off;
+            if (off > intervalMs * 0.25) F.gapsOff++;
+        };
         if (job.hasGen && !backlog) {
-            auto t0 = std::chrono::steady_clock::now();
+            // Pacing: the real frame goes out half a (rendered) frame interval after the generated one. Counted from
+            // when the GPU has finished both: the hand-off comes right after the submit, a whole GPU frame earlier,
+            // and with a GPU frame longer than half the interval both pictures went out together.
+            fgpWaitGpu(job);
+            const auto t0 = std::chrono::steady_clock::now();
             last = fgpPresent(job, F.gen[job.slot].image, F.gen[job.slot].w, F.gen[job.slot].h,
                               job.presentId ? job.presentId - 1 : 0, false);
-            // Pacing: the real frame goes out half a (rendered) frame interval after the generated one.
             if (last) {
-                if (job.warp) t0 = std::chrono::steady_clock::now(); // (the present waited for the GPU itself)
-                const auto target = t0 + std::chrono::microseconds(static_cast<int64_t>(intervalMs * 500.0));
-                std::this_thread::sleep_until(target);
+                countGap();
+                std::this_thread::sleep_until(t0 + std::chrono::microseconds(static_cast<int64_t>(intervalMs * 500.0)));
+                const std::chrono::duration<double, std::milli> done = t0 - job.queued, gap = std::chrono::steady_clock::now() - t0;
+                std::lock_guard<std::mutex> lock(F.m);
+                F.pairs++;
+                F.gpuDoneMs += done.count();
+                F.gapMs += gap.count();
             }
         } else if (job.hasGen) {
             F.skippedGen++;
         }
         VkFence realFence = fgpPresent(job, F.real[job.slot].image, F.real[job.slot].w, F.real[job.slot].h, job.presentId, true);
-        if (realFence) last = realFence;
+        if (realFence) {
+            last = realFence;
+            countGap();
+        }
         if (last) vkWaitForFences(g_device, 1, &last, VK_TRUE, UINT64_MAX); // slot images no longer read
         {
             std::lock_guard<std::mutex> lock(F.m);
@@ -1620,7 +1654,7 @@ EXPORT int dlss_fgp_queue(int slot, uint64_t timeline, uint64_t value, int hasGe
         F.lastQueued = now;
         F.haveLastQueued = true;
         F.jobs.push_back(FgpJob{presentId, slot, reinterpret_cast<VkSemaphore>(timeline), value, hasGen != 0, F.warp[slot].valid,
-                                reinterpret_cast<VkSwapchainKHR>(swapchain), static_cast<uint32_t>(w), static_cast<uint32_t>(h)});
+                                reinterpret_cast<VkSwapchainKHR>(swapchain), static_cast<uint32_t>(w), static_cast<uint32_t>(h), now});
     }
     F.cv.notify_all();
     return 1;
@@ -1645,11 +1679,23 @@ EXPORT int dlss_fgp_take_error() {
 }
 
 // out: [0] frames presented [1] generated frames skipped (catch-up) [2] interval (microseconds)
+// Averages since the last call (microseconds): [3] the GPU finished a frame after its hand-off [4] generated -> real frame
+// [5] how far the time between two pictures was from half the interval [6] per mille of them off by over half of that
 EXPORT void dlss_fgp_stats(uint64_t *out) {
     out[0] = g_fgp.presented.load();
     out[1] = g_fgp.skippedGen.load();
     std::lock_guard<std::mutex> lock(g_fgp.m); // (intervalMs is updated by dlss_fgp_queue under it)
     out[2] = static_cast<uint64_t>(g_fgp.intervalMs * 1000.0);
+    const double n = g_fgp.pairs ? static_cast<double>(g_fgp.pairs) : 1.0;
+    out[3] = static_cast<uint64_t>(g_fgp.gpuDoneMs / n * 1000.0);
+    out[4] = static_cast<uint64_t>(g_fgp.gapMs / n * 1000.0);
+    g_fgp.pairs = 0;
+    g_fgp.gpuDoneMs = g_fgp.gapMs = 0;
+    const double g = g_fgp.gaps ? static_cast<double>(g_fgp.gaps) : 1.0;
+    out[5] = static_cast<uint64_t>(g_fgp.gapOffMs / g * 1000.0);
+    out[6] = static_cast<uint64_t>(static_cast<double>(g_fgp.gapsOff) / g * 1000.0);
+    g_fgp.gaps = g_fgp.gapsOff = 0;
+    g_fgp.gapOffMs = 0;
 }
 
 EXPORT float dlss_read_fg_gpu_time_us() {

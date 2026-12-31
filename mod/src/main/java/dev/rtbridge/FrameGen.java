@@ -262,8 +262,10 @@ final class FrameGen {
         double secs = (now - lastStatsLog) / 1000.0;
         lastStatsLog = now;
         long[] st = bridge.fgpStats();
-        RTBridge.LOGGER.info("[RTBridge] Presenting {} fps ({} generated frames skipped to catch up), frame interval {} ms",
-                String.format("%.1f", (st[0] - lastPresentedCount) / secs), st[1] - lastSkippedCount, String.format("%.2f", st[2] / 1000.0));
+        RTBridge.LOGGER.info("[RTBridge] Presenting {} fps ({} generated frames skipped to catch up), frame interval {} ms; GPU done {} ms after the hand-off, real frame {} ms after the generated one; pictures {} ms off an even rhythm, {}% clearly uneven",
+                String.format("%.1f", (st[0] - lastPresentedCount) / secs), st[1] - lastSkippedCount, String.format("%.2f", st[2] / 1000.0),
+                String.format("%.1f", st[3] / 1000.0), String.format("%.1f", st[4] / 1000.0),
+                String.format("%.1f", st[5] / 1000.0), String.format("%.1f", st[6] / 10.0));
         lastPresentedCount = st[0];
         lastSkippedCount = st[1];
     }

@@ -197,10 +197,10 @@ final class NativeBridge {
         return callInt(() -> (int) fgpTakeError.invokeExact());
     }
 
-    /** {presented, skippedGen, intervalMicros} */
+    /** The seven values of dlss_fgp_stats. */
     long[] fgpStats() {
         return withArena(arena -> {
-            MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG, 3);
+            MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG, 7);
             fgpStats.invokeExact(out);
             return out.toArray(ValueLayout.JAVA_LONG);
         });
