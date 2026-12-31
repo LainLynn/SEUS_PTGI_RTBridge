@@ -492,10 +492,13 @@ public final class RayTracing {
         return level == null || level.dimensionType().hasSkyLight();
     }
 
-    /** Ray tracing is switched on and has not failed (the pack's RT options are compiled in only then). */
+    /**
+     * Ray tracing is switched on, set up and has not failed (the pack's RT options are compiled in only then). Not set
+     * up: Minecraft runs on OpenGL, or the GPU can not do it.
+     */
     public static boolean enabledForPack() {
         RayTracing rt = instance;
-        return DlssConfig.instance().rayTracing != 0 && (rt == null || !rt.failed);
+        return DlssConfig.instance().rayTracing != 0 && rt != null && !rt.failed;
     }
 
     /** Ray tracing is running (cheap check for hooks). */
