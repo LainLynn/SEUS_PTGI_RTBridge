@@ -1,9 +1,12 @@
 package dev.rtbridge.mixin.iris;
 
 import dev.rtbridge.Aurora;
+import dev.rtbridge.CloudBuildUp;
 import dev.rtbridge.HandMotion;
 import dev.rtbridge.Lightning;
+import dev.rtbridge.Nimbostratus;
 import dev.rtbridge.SkyGlow;
+import dev.rtbridge.StormCell;
 import dev.rtbridge.Weather;
 import dev.rtbridge.Wind;
 import net.irisshaders.iris.gl.uniform.UniformHolder;
@@ -32,5 +35,14 @@ abstract class MatrixUniformsMixin {
         uniforms.uniform4f(UniformUpdateFrequency.PER_FRAME, "rtbridgeWeather", Weather::uniform);
         // polar lights (dev.rtbridge.Aurora): visibility, activity, time (s), the night's pattern seed
         uniforms.uniform4f(UniformUpdateFrequency.PER_FRAME, "rtbridgeAurora", Aurora::uniform);
+        // clouds gathering before rain (dev.rtbridge.CloudBuildUp): 0 fair .. 1 about to rain
+        uniforms.uniform1f(UniformUpdateFrequency.PER_FRAME, "rtbridgeCloudBuildUp", CloudBuildUp::uniform);
+        // the rain's cloud layer (dev.rtbridge.Nimbostratus): 0 none .. 1 closed
+        uniforms.uniform1f(UniformUpdateFrequency.PER_FRAME, "rtbridgeNimbus", Nimbostratus::uniform);
+        // the thunderstorm's cumulonimbus (dev.rtbridge.StormCell)
+        uniforms.uniform4f(UniformUpdateFrequency.PER_FRAME, "rtbridgeStorm", StormCell::storm);
+        uniforms.uniform4f(UniformUpdateFrequency.PER_FRAME, "rtbridgeStormDir", StormCell::direction);
+        uniforms.uniform4f(UniformUpdateFrequency.PER_FRAME, "rtbridgeStormMove", StormCell::movement);
+        uniforms.uniform4f(UniformUpdateFrequency.PER_FRAME, "rtbridgeStormFlash", StormCell::flash);
     }
 }

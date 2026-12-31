@@ -41,6 +41,12 @@ abstract class StandardMacrosMixin {
         defines.add(new StringPair("RTBRIDGE_WEATHER", "1"));
         // rtbridgeAurora is registered: polar lights in cold biomes on some nights (dev.rtbridge.Aurora)
         defines.add(new StringPair("RTBRIDGE_AURORA", "1"));
+        // rtbridgeCloudBuildUp is registered: clouds gather before rain (dev.rtbridge.CloudBuildUp)
+        defines.add(new StringPair("RTBRIDGE_CLOUD_BUILDUP", "1"));
+        // rtbridgeNimbus is registered: the rain's cloud layer (dev.rtbridge.Nimbostratus)
+        defines.add(new StringPair("RTBRIDGE_NIMBUS", "1"));
+        // rtbridgeStorm / StormDir / StormMove / StormFlash are registered: the thunderstorm tower (dev.rtbridge.StormCell)
+        defines.add(new StringPair("RTBRIDGE_STORM", "1"));
         float firefly = RTBridge.fireflyClamp();
         if (RayTracing.enabledForPack() && firefly > 0f)
             defines.add(new StringPair("RTBRIDGE_FIREFLY_CLAMP", String.format(Locale.ROOT, "%.3f", firefly)));
